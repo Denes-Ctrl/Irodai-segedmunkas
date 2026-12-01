@@ -1,7 +1,7 @@
 {
- "version": "53",
- "zip": "falszamolo_v53.zip",
- "sha256": "f2f3ecb35ab59225f48794ab8e90f5174036fd4fb1d5e182d1e2a67c2f697a6e",
- "notes": "Normaidő × óradíj, ~290 tételes (képletes) tételkönyvtár, árlista importálása, kiírás beárazása, fejezetek és tételszámok, logós ajánlat érvényességgel és változatokkal, rajzolt villanyjelek a költségvetésben, összekötés Claude-dal",
+ "version": "54",
+ "zip": "falszamolo_v54.zip",
+ "sha256": "4dae4cfb961afa0f1b7bd1985e95474967c04e9cfb81cdb77d472cd970b03f04",
+ "notes": "Javítás: összekötés a Microsoft Store-os Claude Desktoppal, hibakereső (önteszt, napló)",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
