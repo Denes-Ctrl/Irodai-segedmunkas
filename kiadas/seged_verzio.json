@@ -1,7 +1,7 @@
 {
- "version": "52",
- "zip": "falszamolo_v52.zip",
- "sha256": "db094c8ec2dd1bc94723bcc49987ce22a0d5d5f1c8835b0c27460889b2276f58",
- "notes": "Költségvetés: forrás választása, régi helyiségek megtartása, gipszkarton/burkolat/falazás paraméterek, gépész és villany tételek; PDF-mérések áthelyezése, módosítása; fülsor nyilakkal, Tervcsomag fül, lapok jobbra; Rajzoló: falcsoport, födém/álmennyezet mérete, lapméret, vízszintes metszés; 3D tető javítva.",
+ "version": "53",
+ "zip": "falszamolo_v53.zip",
+ "sha256": "f2f3ecb35ab59225f48794ab8e90f5174036fd4fb1d5e182d1e2a67c2f697a6e",
+ "notes": "Normaidő × óradíj, ~290 tételes (képletes) tételkönyvtár, árlista importálása, kiírás beárazása, fejezetek és tételszámok, logós ajánlat érvényességgel és változatokkal, rajzolt villanyjelek a költségvetésben, összekötés Claude-dal",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
