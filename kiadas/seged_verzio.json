@@ -1,7 +1,7 @@
 {
- "version": "54",
- "zip": "falszamolo_v54.zip",
- "sha256": "4dae4cfb961afa0f1b7bd1985e95474967c04e9cfb81cdb77d472cd970b03f04",
- "notes": "Javítás: összekötés a Microsoft Store-os Claude Desktoppal, hibakereső (önteszt, napló)",
+ "version": "55",
+ "zip": "falszamolo_v55.zip",
+ "sha256": "6e6a069808279f2b1f1226e9bc7b17220434c2ca1d87ea9c3f46a34be17d8894",
+ "notes": "Claude-bővítmény (.mcpb) egy kattintásos telepítéssel, javított önteszt és hibakereső",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
