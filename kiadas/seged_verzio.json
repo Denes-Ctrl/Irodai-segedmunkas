@@ -1,7 +1,7 @@
 {
- "version": "55",
- "zip": "falszamolo_v55.zip",
- "sha256": "6e6a069808279f2b1f1226e9bc7b17220434c2ca1d87ea9c3f46a34be17d8894",
- "notes": "Claude-bővítmény (.mcpb) egy kattintásos telepítéssel, javított önteszt és hibakereső",
+ "version": "56",
+ "zip": "falszamolo_v56.zip",
+ "sha256": "742b369fd17c879a56f9baf4f9ea528cbcc68fd13a8471b53b403061974b3d92",
+ "notes": "Falfelismerés a mintás jelmagyarázat alapján (egy anyag = egy típus, a szigetelés külön), elforgatott és új formájú helyiségfeliratok (pl. B.I.14 / L.1 / t: 13 m²), helyiségkontúr a falakból, faljelölések elrejtése, falak törlése / hozzáadása / kézi rajzolása.",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
