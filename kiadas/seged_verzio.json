@@ -1,7 +1,7 @@
 {
- "version": "56",
- "zip": "falszamolo_v56.zip",
- "sha256": "742b369fd17c879a56f9baf4f9ea528cbcc68fd13a8471b53b403061974b3d92",
- "notes": "Falfelismerés a mintás jelmagyarázat alapján (egy anyag = egy típus, a szigetelés külön), elforgatott és új formájú helyiségfeliratok (pl. B.I.14 / L.1 / t: 13 m²), helyiségkontúr a falakból, faljelölések elrejtése, falak törlése / hozzáadása / kézi rajzolása.",
+ "version": "58",
+ "zip": "falszamolo_v58.zip",
+ "sha256": "f88e322f418a92796fd9212cf6b630e2e4c5f72c3041b828c2b72fa35018f088",
+ "notes": "Tolóajtós és vékony ajtós helyiségek automatikus felismerése; Claude-eszközök a helyiségkontúrokhoz és a falak javításához; jobb kattintással új sarokpont / sarok törlése; jobb sarokra igazítás; helyiségszerkesztés a Helyiségek fülön; bejelentkezési javítás (v57).",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
