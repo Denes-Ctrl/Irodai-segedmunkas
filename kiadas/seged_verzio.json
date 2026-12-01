@@ -1,0 +1,7 @@
+{
+ "version": "51",
+ "zip": "falszamolo_v51.zip",
+ "sha256": "baef54385e2d2e2c9ebc1837faa103bfa19ad54c0fefe72daaec4ac400fea7f4",
+ "notes": "Új: költségvetés-készítés. A mérésekből (padló, fal, kerület, nyílászárók) tételsorok, tételkönyvtár saját árakkal, sablonok (pl. fürdőszoba-felújítás), árajánlat Excelbe és PDF-be fejléccel, ÁFA-val, árréssel, külön anyaglista.",
+ "account_url": "https://seged-fiok.kdezsaias.workers.dev"
+}

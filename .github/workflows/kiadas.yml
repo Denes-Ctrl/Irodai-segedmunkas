@@ -1,0 +1,79 @@
+# Irodai Segédmunkás - automatikus GitHub-kiadás.
+# Ha a kiadas/ mappába új változat kerül (seged_verzio.json + falszamolo_vNN.zip, esetleg setup.exe), ez a munkafolyamat
+# magától elkészíti (vagy frissíti) a "vNN" kiadást, feltölti a fájlokat, és "legutóbbi" (latest) kiadásnak jelöli.
+# A program frissítője a .../releases/latest/download/seged_verzio.json címet olvassa.
+name: Kiadás készítése
+
+on:
+  push:
+    branches: [main]
+    paths: ["kiadas/**"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kiadas
+  cancel-in-progress: false
+
+jobs:
+  kiadas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verziófájl és csomag ellenőrzése
+        id: info
+        run: |
+          set -euo pipefail
+          cd kiadas
+          python3 - <<'PY'
+          import hashlib, json, os, sys
+          m = json.load(open("seged_verzio.json", encoding="utf-8"))
+          ver = str(m["version"]).strip()
+          z = m["zip"]
+          if not os.path.isfile(z):
+              sys.exit(f"Hiányzik a csomag: {z}")
+          h = hashlib.sha256(open(z, "rb").read()).hexdigest()
+          if h != m.get("sha256"):
+              sys.exit(f"Az sha256 nem egyezik: {h} != {m.get('sha256')}")
+          files = ["seged_verzio.json", z]
+          if m.get("setup"):
+              if not os.path.isfile(m["setup"]):
+                  sys.exit(f"Hiányzik a telepítő: {m['setup']}")
+              files.append(m["setup"])
+          open("notes.txt", "w", encoding="utf-8").write(m.get("notes") or f"{ver}. változat")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"ver={ver}\n")
+              f.write("files=" + " ".join(files) + "\n")
+          print("Változat:", ver, "fájlok:", files)
+          PY
+
+      - name: Kiadás létrehozása vagy frissítése
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.info.outputs.ver }}
+          FILES: ${{ steps.info.outputs.files }}
+        run: |
+          set -euo pipefail
+          cd kiadas
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "A $TAG kiadás már létezik: a fájlok cseréje."
+            gh release upload "$TAG" $FILES --clobber
+            gh release edit "$TAG" --notes-file notes.txt --latest
+          else
+            gh release create "$TAG" $FILES --title "${VER}. változat" --notes-file notes.txt --latest --target "$GITHUB_SHA"
+          fi
+
+      - name: Ellenőrzés (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.info.outputs.ver }}
+        run: |
+          set -euo pipefail
+          LATEST=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          echo "Legutóbbi kiadás: $LATEST"
+          test "$LATEST" = "v${VER}"
+          curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/seged_verzio.json" | python3 -c "import json,sys; v=json.load(sys.stdin)['version']; print('A frissítő ezt látja:', v); sys.exit(0 if str(v)==sys.argv[1] else 1)" "$VER"

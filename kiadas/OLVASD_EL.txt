@@ -1,0 +1,4 @@
+Ebbe a mappába kerül mindig a legújabb kiadás: seged_verzio.json + falszamolo_vNN.zip.
+Ha ide új változat kerül (push a main ágra), a GitHub magától elkészíti a vNN kiadást (.github/workflows/kiadas.yml),
+és a program frissítője megtalálja. Gép nélkül is működik (pl. telefonról, vagy Claude tölti fel).
+A régi FELTOLTES_GITHUBRA.bat továbbra is használható tartaléknak.
