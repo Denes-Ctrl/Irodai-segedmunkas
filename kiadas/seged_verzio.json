@@ -1,7 +1,7 @@
 {
- "version": "59",
- "zip": "falszamolo_v59.zip",
- "sha256": "20be0a6e40cf44ff91fd44a5a3954adc6a6a45ebf26954f550f548aef3a6a11b",
- "notes": "Ajtók felismerése a méretfeliratokból (90 / 2,10), M=1:100 méretarány, vékony falas fürdő, Claude-eszközök frissítése minden fiókban, GitHub-tanúsítvány javítás",
+ "version": "60",
+ "zip": "falszamolo_v60.zip",
+ "sha256": "ec9c36cba73d6a08bac85e096b802d1a4c3e5e363b0b2c85de4163618b4112ec",
+ "notes": "Szürke tónusú átalakítási tervek (Kazinczy 55): csak 3 falfajta (megmaradó, új, elbontott), szabad falnyílások és ajtók a szaggatott vonalból és a méretfeliratból, kód nélküli helyiségfeliratok, metszetekből csak szintmagasság, Faljelölések elrejtése gomb, falszakasz átsorolása meglévő típusba, Claude: falak újratanítása, bővebb Claude Desktop felismerés.",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
