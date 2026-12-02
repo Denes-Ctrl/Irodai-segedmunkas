@@ -1,7 +1,7 @@
 {
- "version": "58",
- "zip": "falszamolo_v58.zip",
- "sha256": "f88e322f418a92796fd9212cf6b630e2e4c5f72c3041b828c2b72fa35018f088",
- "notes": "Tolóajtós és vékony ajtós helyiségek automatikus felismerése; Claude-eszközök a helyiségkontúrokhoz és a falak javításához; jobb kattintással új sarokpont / sarok törlése; jobb sarokra igazítás; helyiségszerkesztés a Helyiségek fülön; bejelentkezési javítás (v57).",
+ "version": "59",
+ "zip": "falszamolo_v59.zip",
+ "sha256": "20be0a6e40cf44ff91fd44a5a3954adc6a6a45ebf26954f550f548aef3a6a11b",
+ "notes": "Ajtók felismerése a méretfeliratokból (90 / 2,10), M=1:100 méretarány, vékony falas fürdő, Claude-eszközök frissítése minden fiókban, GitHub-tanúsítvány javítás",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
