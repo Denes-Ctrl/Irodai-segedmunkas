@@ -1,0 +1,7 @@
+{
+  "appId": "hu.segedmunkas.helyszin",
+  "appName": "Segédmunkás",
+  "webDir": "www",
+  "android": { "allowMixedContent": false },
+  "server": { "androidScheme": "https" }
+}

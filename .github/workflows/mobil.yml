@@ -1,0 +1,49 @@
+# Irodai Segédmunkás – a telefonos alkalmazás (Android) fordítása.
+# A mobil/ mappa változásakor (vagy kézzel indítva) elkészül az APK, és letölthető „artifact”-ként kerül a futás mellé.
+# Az aláírás a fejlesztő gépén történik (a kulcs nem kerül a GitHubra); a kész, aláírt APK a „mobil-app” kiadásba kerül.
+name: Mobil app (Android)
+
+on:
+  push:
+    paths: ["mobil/**", ".github/workflows/mobil.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Csomagok és webes fájlok
+        working-directory: mobil
+        run: |
+          npm ci --no-audit --no-fund
+          npx cap sync android
+
+      - name: APK fordítása
+        working-directory: mobil/android
+        env:
+          APP_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          chmod +x gradlew
+          export APP_VERSION_NAME=$(node -p "require('../package.json').version")
+          ./gradlew --no-daemon assembleRelease
+          ls -la app/build/outputs/apk/release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segedmunkas-apk
+          path: mobil/android/app/build/outputs/apk/release/*.apk
+          retention-days: 30

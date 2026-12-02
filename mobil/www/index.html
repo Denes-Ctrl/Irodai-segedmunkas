@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f3a5f">
+<title>Segédmunkás – helyszín</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="top">
+  <button id="back" class="icon" aria-label="Vissza" hidden>‹</button>
+  <div id="title">Irodai Segédmunkás</div>
+  <button id="sync" class="sync" aria-label="Szinkron"><span class="dot"></span><span id="synctxt"></span></button>
+</header>
+<main id="main"></main>
+<nav id="tabs" hidden>
+  <button data-tab="plan"><span class="ti">▦</span>Alaprajz</button>
+  <button data-tab="rooms"><span class="ti">⌂</span>Helyiségek</button>
+  <button data-tab="items"><span class="ti">!</span>Hibalista</button>
+  <button data-tab="quote"><span class="ti">Ft</span>Ajánlat</button>
+  <button data-tab="mats"><span class="ti">☑</span>Anyagok</button>
+</nav>
+<div id="sheet" class="sheet" hidden><div class="sheet-bg"></div><div class="sheet-box"></div></div>
+<div id="toast" hidden></div>
+<input id="cam" type="file" accept="image/*" capture="environment" hidden>
+<input id="gal" type="file" accept="image/*" multiple hidden>
+<script src="capacitor.js"></script>
+<script src="quote.js"></script>
+<script src="pdfmini.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
