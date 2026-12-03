@@ -105,3 +105,11 @@ table.q tr.grp td { font-weight: 700; background: var(--bg); }
 .empty { text-align: center; color: var(--mute); padding: 40px 10px; }
 .login { max-width: 420px; margin: 0 auto; padding: 30px 18px; }
 .login img { width: 84px; height: 84px; display: block; margin: 10px auto 8px; }
+.k-munkavedelem { background: #b06000; }
+#tabs button[hidden] { display: none; }
+.draw-bar .btn { flex: 1; padding: 0 6px; }
+.prev-bar { position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 6; background: var(--card); border: 2px solid #e8710a;
+  border-radius: var(--r); padding: 10px; box-shadow: 0 2px 10px rgba(0,0,0,.25); }
+.prev-bar .row { margin-top: 8px; } .prev-bar .btn { min-height: 40px; }
+.card.rev .t2 { font-size: 14px; color: var(--mute); margin-top: 3px; } .card.rev .t2.cm { color: inherit; }
+.pill { display: inline-block; color: #fff; border-radius: 10px; padding: 1px 8px; font-size: 12px; font-weight: 600; }

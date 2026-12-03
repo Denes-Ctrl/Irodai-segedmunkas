@@ -3,7 +3,7 @@
 // Internet nélkül is működik: a projekt és a bejegyzések a telefonon is megmaradnak, és a következő kapcsolatkor
 // szinkronizálódnak.
 "use strict";
-const VERSION = "1.0";
+const VERSION = "1.2";
 // Android-alkalmazásként (Capacitor) a szerver más címen van; böngészőben ugyanazon a címen
 const CAP = window.Capacitor;
 const NATIVE = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
@@ -13,7 +13,20 @@ const KIND = {
   hiba: { t: "Hiba", l: "!", d: "pl. repedés, beázás" }, feladat: { t: "Feladat", l: "F", d: "elvégzendő munka" },
   foto: { t: "Fotó", l: "K", d: "kép megjegyzéssel" }, meres: { t: "Mérés", l: "M", d: "kézi méret" },
   jegyzet: { t: "Megjegyzés", l: "J", d: "szöveges jegyzet" }, ajanlat: { t: "Árajánlat", l: "Á", d: "" },
+  munkavedelem: { t: "Munkavédelem", l: "⚠", d: "hiányosság, azonnali teendő" },
 };
+const KCOL = { hiba: "#d93025", feladat: "#1a73e8", foto: "#188038", meres: "#9334e6", jegyzet: "#e37400", ajanlat: "#5f6368", munkavedelem: "#b06000" };
+const TASKS = ["hiba", "feladat", "munkavedelem"];          // lezárható / készre jelenthető bejegyzések
+const ROLE_NAMES = { pv: "Projektvezető", tervezo: "Tervező", me: "Műszaki ellenőr", mv: "Munkavédelmi megbízott",
+                     ev: "Építésvezető", elok: "Műszaki előkészítő", alv: "Alvállalkozó" };
+// szerepenként más fülek látszanak (a projektvezető a Szereplők kezelésében módosítja a szerepeket)
+const ROLE_TABS = { pv: ["plan", "rooms", "items", "revs", "quote", "mats"], ev: ["plan", "rooms", "items", "revs", "quote", "mats"],
+                    me: ["plan", "items", "revs", "rooms", "mats"], tervezo: ["plan", "revs", "items", "rooms"], mv: ["plan", "items"],
+                    elok: ["quote", "mats", "rooms", "plan"], alv: ["plan", "items"] };
+const FULL_PERMS = { plan: true, members: true, close: true, report: false, comment: true, quote: true, mats: true, send_mats: true,
+                     delete_any: true, create: ["hiba", "feladat", "foto", "meres", "jegyzet", "ajanlat", "munkavedelem"],
+                     rev_draw: true, revs: true, rev_approve: ["tervezo", "ev"] };
+const ST_TXT = { nyitott: "nyitott", keszre: "készre jelentve – elfogadásra vár", kesz: "lezárva" };
 const FIELDS = { h: ["Belmagasság", "m"], floor: ["Padlóterület", "m²"], per: ["Kerület", "m"], wall: ["Nettó falfelület", "m²"],
                  len: ["Falhossz / távolság", "m"], other: ["Egyéb méret", ""] };
 const $ = (s, el = document) => el.querySelector(s);
@@ -58,8 +71,15 @@ const LS = {
 
 // ------------------------------------------------------------------ szerver
 const S = { cred: LS.get("cred", null), projects: null, proj: null, snap: null, items: {}, dirty: new Set(), page: 0, tab: "plan",
-            imgUrls: {}, filter: "open", quote: null, syncing: false, lastSync: 0, online: navigator.onLine };
+            imgUrls: {}, filter: "open", layer: LS.get("layer", true), mm: false, mA: null, mEdge: null, tabs: null, quote: null, syncing: false, lastSync: 0, online: navigator.onLine };
 
+const PM = () => (S.proj && S.proj.perms) || FULL_PERMS;
+const ROLE = () => (S.proj && S.proj.role) || "pv";
+const canCreate = (k) => PM().create.includes(k);
+const isMine = (it) => { const a = (it.data || {})._author; return a ? a === S.cred.email : (!S.proj || S.proj.owner !== false); };
+const evLocked = (it) => ROLE() === "ev" && (it.data || {})._role === "tervezo" && !isMine(it);   // 1.2: tervezői pont
+const canClose = (it) => !evLocked(it) && (PM().close || (ROLE() === "mv" && it.kind === "munkavedelem") || (isMine(it) && it.kind === "feladat"));
+const canEdit = (it) => !evLocked(it) && (isMine(it) || PM().delete_any || PM().close);
 async function api(cmd, body) {
   const r = await fetch(BASE + "/api/m/" + cmd, { method: "POST", headers: { "content-type": "application/json" },
                                           body: JSON.stringify(Object.assign({}, body || {}, { email: S.cred.email, auth: S.cred.auth })) });
@@ -231,7 +251,14 @@ async function syncNow(quiet) {
         } else photos.push(ph);
       }
       it.photos = photos;
-      const r = await api("item_save", { project: pid, item: it });
+      let r;
+      try { r = await api("item_save", { project: pid, item: it }); }
+      catch (e) {
+        if (e.code !== "forbidden") throw e;
+        toast(e.message, 4500);                                  // a szerver nem engedte: a szerver szerinti állapot jön vissza
+        delete S.items[id]; S.dirty.delete(id); LS.set("since:" + pid, 0); changed = true;
+        continue;
+      }
       if (S.proj && S.proj.id === pid) {
         S.items[id] = Object.assign(r.item, { photos: r.item.photos });
         S.dirty.delete(id);
@@ -246,6 +273,8 @@ async function syncNow(quiet) {
       if (!old || (it.updated || 0) >= (old.updated || 0)) { S.items[it.id] = it; changed = true; }
     }
     LS.set("since:" + pid, r.now || since);
+    checkNotes(true);
+    loadRevs(true);
     if (S.snap && r.updated && r.updated > (S.proj.updated || 0)) toast("A gépről frissebb változat érkezett – a Projektek listából nyisd meg újra.", 5000);
     S.lastSync = Date.now();
   } catch (e) {
@@ -380,6 +409,63 @@ function logout() {
   renderLogin("Jelentkezz be újra.");
 }
 
+// ------------------------------------------------------------------ közös projektek: meghívás, értesítés, szereplők
+async function checkInvites() {
+  let j;
+  try { j = await api("invites", {}); } catch (e) { return; }
+  const show = (i) => {
+    const v = j.invites[i];
+    if (!v) return renderProjects();
+    sheet(`<h3>Meghívás</h3><p><b>${esc(v.by || "")}</b> meghívott a(z) <b>„${esc(v.name)}”</b> projektbe.</p>
+      <p>Szereped: <b>${esc(v.role_name)}</b></p><p class="mute">Elfogadás után a projekt megjelenik a listádban.</p>
+      <div class="row"><button class="btn" id="no">Elutasítom</button><button class="btn pri" id="yes">Elfogadom</button></div>`, (box) => {
+      const ans = async (acc) => {
+        try { await api("invite_answer", { project: v.project, accept: acc }); toast(acc ? "Csatlakoztál a projekthez." : "Meghívás elutasítva."); }
+        catch (e) { toast(e.message); }
+        closeSheet(); show(i + 1);
+      };
+      $("#yes", box).onclick = () => ans(true);
+      $("#no", box).onclick = () => ans(false);
+    });
+  };
+  if (j.invites.length) show(0);
+}
+async function checkNotes(quiet) {
+  let j;
+  try { j = await api("notes", {}); } catch (e) { return []; }
+  const last = LS.get("lastNote", 0), fresh = j.notes.filter((n) => n.id > last);
+  if (fresh.length) {
+    LS.set("lastNote", fresh[0].id);
+    if (quiet) toast((fresh[0].kind === "munkavedelem" ? "⚠ " : "") + fresh[0].text + (fresh.length > 1 ? ` (+${fresh.length - 1})` : ""), 6000);
+  }
+  return j.notes;
+}
+async function membersSheet() {
+  let j;
+  try { j = await api("members", { project: S.proj.id }); } catch (e) { return toast(e.message); }
+  const pv = j.me.perms.members;
+  const roleSel = (sel, id) => `<select ${id ? `id="${id}"` : ""} data-r>${Object.entries(j.roles).map(([k, v]) => `<option value="${k}" ${k === sel ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>`;
+  const st = { aktiv: "csatlakozott", meghivott: "meghívva, még nem fogadta el", elutasitva: "elutasította" };
+  sheet(`<h3>Szereplők – ${esc(S.proj.name)}</h3>
+    <div class="list">${j.members.map((m) => `<div class="it" data-e="${esc(m.email)}"><div class="main">
+      <div class="t1">${esc(m.email)}</div><div class="t2">${m.owner ? "tulajdonos · " : ""}${esc(st[m.status] || m.status)}${m.role === "elok" && m.can_send ? " · kiküldhet anyaglistát" : ""}</div>
+      ${pv && !m.owner ? `<div class="row" style="margin-top:6px">${roleSel(m.role)}<button class="btn danger" data-x>Eltávolítás</button></div>
+        ${m.role === "elok" ? `<label class="row" style="margin-top:6px;flex:none"><input type="checkbox" data-cs ${m.can_send ? "checked" : ""} style="flex:none;width:22px;height:22px"> Anyaglistát kiküldhet</label>` : ""}`
+        : `<div class="t2"><b>${esc(m.role_name)}</b></div>`}</div></div>`).join("")}</div>
+    ${pv ? `<h3>Új szereplő meghívása</h3><label class="f">E-mail cím (a fiókja címe)</label><input id="ne" type="email" placeholder="nev@ceg.hu">
+      <label class="f">Szerep</label>${roleSel("alv", "nr")}<button class="btn pri wide" id="inv" style="margin-top:10px">Meghívás</button>
+      <p class="mute">A meghívott a saját fiókjában, felugró ablakban fogadja el. Egy szerephez több ember is tartozhat.</p>` : `<p class="mute">Szerepet a projektvezető módosíthat.</p>`}`, (box) => {
+    const set = async (body) => { try { await api("member_set", { project: S.proj.id, ...body }); toast("Mentve."); closeSheet(); membersSheet(); } catch (e) { toast(e.message); } };
+    $$(".it[data-e]", box).forEach((el) => {
+      const e = el.dataset.e;
+      if ($("[data-r]", el)) $("[data-r]", el).onchange = (ev) => set({ target: e, role: ev.target.value });
+      if ($("[data-x]", el)) $("[data-x]", el).onclick = () => { if (confirm(`Eltávolítod: ${e}?`)) set({ target: e, remove: true }); };
+      if ($("[data-cs]", el)) $("[data-cs]", el).onchange = (ev) => set({ target: e, can_send: ev.target.checked });
+    });
+    if ($("#inv", box)) $("#inv", box).onclick = () => { const e = $("#ne", box).value.trim(); if (!e) return toast("Add meg az e-mail címet."); set({ target: e, role: $("#nr", box).value }); };
+  });
+}
+
 async function renderProjects() {
   S.proj = null; S.snap = null; S.items = {}; S.dirty = new Set();
   showTabs(false);
@@ -392,7 +478,7 @@ async function renderProjects() {
       <div class="list">${list.length ? list.map((p) => `<div class="it" data-id="${esc(p.id)}">
           <span class="badge" style="background:#1f3a5f">▦</span>
           <div class="main"><div class="t1">${esc(p.name)}</div>
-          <div class="t2">${p.pages} lap · ${p.rooms} helyiség · ${p.open_n ? `<b style="color:var(--hiba)">${p.open_n} nyitott hiba/feladat</b>` : "nincs nyitott hiba"}<br>gépről küldve: ${fmtDate(p.updated)}</div></div>
+          <div class="t2">${p.owner === 0 ? `<b>${esc(p.role_name || "")}</b> · közös projekt · ` : ""}${p.pages} lap · ${p.rooms} helyiség · ${p.open_n ? `<b style="color:var(--hiba)">${p.open_n} nyitott hiba/feladat</b>` : "nincs nyitott hiba"}<br>gépről küldve: ${fmtDate(p.updated)}</div></div>
         </div>`).join("") : `<div class="empty">Még nincs projekt a telefonon.<br><br>A gépi programban nyisd meg a munkát, majd:<br><b>Fájl fül › Telefon (helyszín) › Küldés a telefonra</b></div>`}</div>
       <div class="card mute" style="margin-top:24px">Belépve: ${esc(S.cred.email)} · mobil ${VERSION}<br><br>
         <button id="lo" class="btn">Kilépés</button>
@@ -407,6 +493,16 @@ async function renderProjects() {
     const j = await api("projects", {});
     LS.set("projects", j.projects);
     draw(j.projects, "");
+    if (j.invites) checkInvites();
+    const notes = await checkNotes(false);
+    if (notes.length && $("#main .pad")) {
+      const c = document.createElement("div");
+      c.className = "card";
+      c.innerHTML = `<b>Értesítések</b>${notes.slice(0, 8).map((n) => `<div class="t2" style="margin-top:6px">${n.kind === "munkavedelem" ? "⚠ " : ""}${esc(n.text)} <span class="mute">${fmtDate(n.created)}</span></div>`).join("")}
+        <button class="btn" id="nseen" style="margin-top:10px">Rendben, elolvastam</button>`;
+      $("#main .pad").prepend(c);
+      $("#nseen").onclick = async () => { await api("notes", { seen: notes[0].id }).catch(() => {}); c.remove(); };
+    }
   } catch (e) {
     if (e.code === "auth") return logout();
     draw(cached, "A lista nem frissült: " + e.message);
@@ -430,6 +526,7 @@ async function openProject(p) {
     }
     if (!meta) throw new Error("A projekt még nincs letöltve, és nincs internet.");
     S.proj.updated = meta.updated;
+    S.proj.role = meta.role || "pv"; S.proj.perms = meta.perms || FULL_PERMS; S.proj.owner = meta.owner !== false;
     const sb = await getBlob(meta.snap);
     S.snap = JSON.parse(await sb.text());
     S.snap.pages.forEach((pg) => { if (pg.img) getBlob(pg.img).catch(() => {}); });   // előtöltés internet nélküli munkához
@@ -439,6 +536,13 @@ async function openProject(p) {
   }
   if (S.page >= S.snap.pages.length) S.page = 0;
   S.quote = (await DB.get("quote:" + p.id)) || null;
+  const rc = LS.get("revs:" + p.id, null);
+  S.revs = rc ? rc.revs : []; S.revVer = rc ? rc.version : 0; S.prev = null; S.draw = null; S.snapOrig = null; S.revF = null;
+  S.revLayer = LS.get("revLayer", true);
+  S.tabs = (ROLE_TABS[S.proj.role] || ROLE_TABS.pv).filter((t) => (t !== "quote" || PM().quote) && (t !== "mats" || PM().mats) && (t !== "revs" || PM().revs));
+  S.tab = S.tabs[0];
+  $$("#tabs button").forEach((b) => { b.hidden = !S.tabs.includes(b.dataset.tab); });
+  if (S.proj.role !== "pv" || !S.proj.owner) setTitle(`${p.name} · ${ROLE_NAMES[S.proj.role] || ""}`, () => renderProjects());
   showTabs(true);
   renderTab();
   syncNow(true);
@@ -446,7 +550,7 @@ async function openProject(p) {
 
 function renderTab() {
   $$("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === S.tab));
-  ({ plan: renderPlan, rooms: renderRooms, items: renderItems, quote: renderQuote, mats: renderMats })[S.tab]();
+  ({ plan: renderPlan, rooms: renderRooms, items: renderItems, quote: renderQuote, mats: renderMats, revs: renderRevs })[S.tab]();
 }
 
 // ------------------------------------------------------------------ alaprajz (nagyítás, mozgatás, pontok)
@@ -455,17 +559,30 @@ async function renderPlan() {
   const pages = S.snap.pages;
   if (!pages.length) { $("#main").innerHTML = `<div class="empty">Ebben a projektben nincs alaprajz.</div>`; return; }
   const pg = pages[S.page];
-  $("#main").innerHTML = `<div class="plan" id="plan">
+  $("#main").innerHTML = `<div class="plan" id="plan">${S.draw ? drawBar() : `
     <div class="plan-bar">${pages.length > 1 ? `<select id="pgsel">${pages.map((p, i) => `<option value="${i}" ${i === S.page ? "selected" : ""}>${esc(p.title)}</option>`).join("")}</select>` : `<div></div>`}
-      <button class="btn" id="fit">Teljes</button></div>
-    <div class="stage" id="stage"><img id="pimg" alt=""><svg id="psvg"></svg></div>
-    <div class="plan-hint" id="hint">Koppints az alaprajzra: hiba, feladat, fotó, mérés</div></div>`;
+      <button class="btn" id="lay" title="Hibalista réteg">${S.layer ? "Hibák ✓" : "Hibák ✗"}</button>
+      ${canCreate("meres") ? `<button class="btn ${S.mm ? "pri" : ""}" id="mm" title="Méretfelvétel">📏</button>` : ""}
+      ${PM().rev_draw ? `<button class="btn" id="drw" title="Rajz a tervre">✎</button>` : ""}
+      <button class="btn" id="fit">Teljes</button></div>`}
+    <div class="stage" id="stage"><img id="pimg" alt=""><svg id="psvg"></svg></div>${S.prev ? prevBanner() : ""}
+    <div class="plan-hint" id="hint">${S.layer ? "Koppints az alaprajzra: hiba, feladat, fotó · 📏 méretfelvétel" : "A hibalista réteg ki van kapcsolva (Hibák ✗)"}</div></div>`;
+  if (S.draw) bindDrawBar(); else {
+  if ($("#drw")) $("#drw").onclick = startDraw;
   if ($("#pgsel")) $("#pgsel").onchange = (e) => { S.page = +e.target.value; LS.set("page:" + S.proj.id, S.page); renderPlan(); };
   $("#fit").onclick = fitPlan;
+  $("#lay").onclick = () => { S.layer = !S.layer; LS.set("layer", S.layer); $("#lay").textContent = S.layer ? "Hibák ✓" : "Hibák ✗"; renderPlanOverlay(); };
+  if ($("#mm")) $("#mm").onclick = () => {
+    S.mm = !S.mm; S.mA = null; $("#mm").classList.toggle("pri", S.mm); renderPlanOverlay();
+    toast(S.mm ? "Méretfelvétel: koppints egy falra, vagy két pontra, amelyek között mértél." : "Méretfelvétel vége.", 4000);
+  };
+  }
+  bindPrevBanner();
   setTimeout(() => { const h = $("#hint"); if (h) h.style.display = "none"; }, 6000);
   const img = $("#pimg");
   try { img.src = await blobUrl(pg.img); } catch (e) { $("#plan").innerHTML = `<div class="empty">Az alaprajzkép nem tölthető le: ${esc(e.message)}</div>`; return; }
   await img.decode().catch(() => {});
+  if (!img.isConnected || !$("#psvg")) return;          // közben másik lapra váltott
   V.w = pg.w; V.h = pg.h;
   img.width = pg.w; img.height = pg.h;
   const svg = $("#psvg");
@@ -504,14 +621,25 @@ function renderPlanOverlay() {
       h += `<text x="${cx * W}" y="${cy * H}" font-size="${12 * k}" text-anchor="middle" fill="#1a3d7c" font-weight="600" paint-order="stroke" stroke="#fff" stroke-width="${3 * k}">${esc(r.code || r.label)}</text>`;
     }
   }
-  const its = Object.values(S.items).filter((it) => !it.deleted && it.pid === pg.pid && it.x !== null && it.x !== undefined);
+  const its = S.layer || S.mm ? Object.values(S.items).filter((it) => !it.deleted && it.pid === pg.pid && it.x !== null && it.x !== undefined
+    && (S.layer || it.kind === "meres")) : [];
   its.sort((a, b) => (a.created || 0) - (b.created || 0));
-  const col = { hiba: "#d93025", feladat: "#1a73e8", foto: "#188038", meres: "#9334e6", jegyzet: "#e37400", ajanlat: "#5f6368" };
   for (const it of its) {
-    const x = it.x * W, y = it.y * H, done = it.status === "kesz", r = 13 * k;
-    h += `<g data-id="${esc(it.id)}"><circle cx="${x}" cy="${y}" r="${r}" fill="${done ? "#9aa0a6" : col[it.kind] || "#555"}" stroke="#fff" stroke-width="${2.5 * k}"/>
-      <text x="${x}" y="${y + 4.5 * k}" font-size="${13 * k}" text-anchor="middle" fill="#fff" font-weight="700">${done ? "✓" : (KIND[it.kind] || {}).l || "?"}</text></g>`;
+    const d = it.data || {};
+    if (it.kind === "meres" && Array.isArray(d.a) && Array.isArray(d.b)) {      // méretvonal a két pont között
+      const [x1, y1, x2, y2] = [d.a[0] * W, d.a[1] * H, d.b[0] * W, d.b[1] * H];
+      h += `<g data-id="${esc(it.id)}"><line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${KCOL.meres}" stroke-width="${3 * k}"/>
+        <circle cx="${x1}" cy="${y1}" r="${4 * k}" fill="${KCOL.meres}"/><circle cx="${x2}" cy="${y2}" r="${4 * k}" fill="${KCOL.meres}"/>
+        <text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2 - 6 * k}" font-size="${14 * k}" text-anchor="middle" fill="${KCOL.meres}" font-weight="700" paint-order="stroke" stroke="#fff" stroke-width="${4 * k}">${esc(fnum(d.value, 2))} m</text></g>`;
+      continue;
+    }
+    const x = it.x * W, y = it.y * H, done = it.status === "kesz", rep = it.status === "keszre", r = 13 * k;
+    h += `<g data-id="${esc(it.id)}"><circle cx="${x}" cy="${y}" r="${r}" fill="${done ? "#9aa0a6" : KCOL[it.kind] || "#555"}" stroke="${rep ? "#188038" : "#fff"}" stroke-width="${(rep ? 4 : 2.5) * k}"/>
+      <text x="${x}" y="${y + 4.5 * k}" font-size="${13 * k}" text-anchor="middle" fill="#fff" font-weight="700">${done ? "✓" : rep ? "?" : (KIND[it.kind] || {}).l || "?"}</text></g>`;
   }
+  h += revOverlay(pg, k);
+  if (S.mm && S.mA) h += `<circle cx="${S.mA[0] * W}" cy="${S.mA[1] * H}" r="${6 * k}" fill="${KCOL.meres}" stroke="#fff" stroke-width="${2 * k}"/>`;
+  if (S.mm && S.mEdge) h += `<line x1="${S.mEdge[0][0] * W}" y1="${S.mEdge[0][1] * H}" x2="${S.mEdge[1][0] * W}" y2="${S.mEdge[1][1] * H}" stroke="#f9ab00" stroke-width="${6 * k}" opacity=".8"/>`;
   svg.innerHTML = h;
 }
 function planGestures(el) {
@@ -520,12 +648,20 @@ function planGestures(el) {
   const toImg = (cx, cy) => { const b = el.getBoundingClientRect(); return [(cx - b.left - V.x) / V.s, (cy - b.top - V.y) / V.s]; };
   const clampS = (s) => Math.max(0.05, Math.min(8, s));
   el.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".plan-bar")) return;
+    if (e.target.closest(".plan-bar, .prev-bar")) return;
     el.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pts.size === 1) { start = { x: e.clientX, y: e.clientY, t: Date.now(), vx: V.x, vy: V.y }; moved = false; }
+    if (pts.size === 1) {
+      start = { x: e.clientX, y: e.clientY, t: Date.now(), vx: V.x, vy: V.y }; moved = false;
+      if (S.draw && S.draw.tool === "pen") {                     // 1.2: rajzolás egy ujjal
+        const pg = S.snap.pages[S.page], [ix, iy] = toImg(e.clientX, e.clientY);
+        S.stroke = { pid: pg.pid, c: S.draw.c, w: 3, pts: [[Math.round(ix / pg.w * 1e5) / 1e5, Math.round(iy / pg.h * 1e5) / 1e5]] };
+        start.draw = true;
+      }
+    }
     else if (pts.size === 2) {
       const [a, b] = [...pts.values()];
+      S.stroke = null;
       start = { pinch: true, d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, s: V.s, vx: V.x, vy: V.y };
       moved = true;
     }
@@ -541,6 +677,10 @@ function planGestures(el) {
       const ix = (start.mx - b.left - start.vx) / start.s, iy = (start.my - b.top - start.vy) / start.s;
       V.s = s; V.x = mx - b.left - ix * s; V.y = my - b.top - iy * s;
       applyView();
+    } else if (start.draw && S.stroke) {
+      const pg = S.snap.pages[S.page], [ix, iy] = toImg(e.clientX, e.clientY), f = [Math.round(ix / pg.w * 1e5) / 1e5, Math.round(iy / pg.h * 1e5) / 1e5];
+      const l = S.stroke.pts[S.stroke.pts.length - 1];
+      if (Math.hypot((f[0] - l[0]) * pg.w, (f[1] - l[1]) * pg.h) * V.s > 3) { S.stroke.pts.push(f); moved = true; renderPlanOverlay(); }
     } else if (!start.pinch) {
       const dx = e.clientX - start.x, dy = e.clientY - start.y;
       if (Math.hypot(dx, dy) > 8) moved = true;
@@ -551,6 +691,10 @@ function planGestures(el) {
     if (!pts.has(e.pointerId)) return;
     pts.delete(e.pointerId);
     if (start && start.pinch) { renderPlanOverlay(); saveView(); if (pts.size === 0) start = null; else start = null; return; }
+    if (pts.size === 0 && start && start.draw) {
+      if (S.stroke && S.stroke.pts.length >= 2 && S.draw) { S.draw.strokes.push(S.stroke); S.draw.order.push("strokes"); }
+      S.stroke = null; start = null; renderPlanOverlay(); return;
+    }
     if (pts.size === 0 && start) {
       if (!moved && Date.now() - start.t < 500) {
         const now = Date.now();
@@ -576,9 +720,45 @@ function planGestures(el) {
     applyView(); renderPlanOverlay(); saveView();
   }, { passive: false });
 }
+function nearestEdge(pg, ix, iy, tol) {
+  // a legközelebbi helyiségkontúr-él (fal) a koppintás körül: [[x,y],[x,y]] 0..1 arányban, vagy null
+  let best = null, bd = tol;
+  for (const r of pg.rooms) {
+    const P = r.poly || [];
+    for (let i = 0; i < P.length; i++) {
+      const a = [P[i][0] * pg.w, P[i][1] * pg.h], b = [P[(i + 1) % P.length][0] * pg.w, P[(i + 1) % P.length][1] * pg.h];
+      const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+      if (L2 < 1) continue;
+      const t = Math.max(0, Math.min(1, ((ix - a[0]) * dx + (iy - a[1]) * dy) / L2));
+      const d = Math.hypot(a[0] + t * dx - ix, a[1] + t * dy - iy);
+      if (d < bd && t > 0.03 && t < 0.97) { bd = d; best = [P[i], P[(i + 1) % P.length]]; }
+    }
+  }
+  return best;
+}
+function measureTap(pg, ix, iy) {
+  const f = [Math.round(ix / pg.w * 1e5) / 1e5, Math.round(iy / pg.h * 1e5) / 1e5];
+  let a, b, wall = false;
+  if (!S.mA) {
+    const e = nearestEdge(pg, ix, iy, 16 / V.s);
+    if (!e) { S.mA = f; S.mEdge = null; renderPlanOverlay(); return toast("Első pont kijelölve – koppints a második pontra."); }
+    [a, b] = e; wall = true; S.mEdge = e; renderPlanOverlay();
+  } else { a = S.mA; b = f; }
+  S.mA = null;
+  const px = Math.hypot((a[0] - b[0]) * pg.w, (a[1] - b[1]) * pg.h), est = pg.m_per_px ? px * pg.m_per_px : null;
+  const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], room = roomAt(S.page, mid[0], mid[1]) || "";
+  const it = { id: uid(), kind: "meres", pid: pg.pid, x: Math.round(mid[0] * 1e5) / 1e5, y: Math.round(mid[1] * 1e5) / 1e5, room, text: "",
+               status: "nyitott", data: { field: "len", value: null, label: wall ? "fal" : "távolság", a, b, est: est ? Math.round(est * 100) / 100 : null },
+               photos: [], created: Date.now(), updated: Date.now(), deleted: 0, by: "mobil" };
+  S.mEdge = null; renderPlanOverlay();
+  editItem(it, true);
+}
 function planTap(cx, cy, toImg) {
   const pg = S.snap.pages[S.page];
   const [ix, iy] = toImg(cx, cy);
+  if (S.draw) return S.draw.tool === "text" ? drawTextAt(pg, ix, iy) : null;
+  if (S.mm) return measureTap(pg, ix, iy);
+  if (!S.layer) return toast("A hibalista réteg ki van kapcsolva – kapcsold be a „Hibák” gombbal.");
   // meglévő pont?
   let best = null, bd = 24 / V.s;
   for (const it of Object.values(S.items)) {
@@ -593,7 +773,7 @@ function planTap(cx, cy, toImg) {
 }
 function addMenu(at) {
   sheet(`<h3>Új bejegyzés${at.room ? ` – ${esc(at.room)}` : ""}</h3>
-    <div class="kinds">${["hiba", "feladat", "foto", "meres", "jegyzet"].map((k) => `<button data-k="${k}"><span class="badge k-${k}">${KIND[k].l}</span>${KIND[k].t}</button>`).join("")}
+    <div class="kinds">${["hiba", "feladat", "munkavedelem", "foto", "meres", "jegyzet"].filter(canCreate).map((k) => `<button data-k="${k}"><span class="badge k-${k}">${KIND[k].l}</span>${KIND[k].t}</button>`).join("")}
     <button data-k="x"><span class="badge" style="background:#9aa0a6">×</span>Mégse</button></div>`, (box) => {
     $$("[data-k]", box).forEach((b) => (b.onclick = async () => {
       const k = b.dataset.k;
@@ -601,6 +781,7 @@ function addMenu(at) {
       const it = { id: uid(), kind: k, pid: at.pid || "", x: at.x ?? null, y: at.y ?? null, room: at.room || "", text: "",
                    status: "nyitott", data: {}, photos: [], created: Date.now(), updated: Date.now(), deleted: 0, by: "mobil" };
       if (k === "meres") it.data = { field: at.field || "h", value: null };
+      if (k === "munkavedelem") it.data = { assign: "" };
       closeSheet();
       if (k === "foto") {
         const files = await pickPhoto(true);
@@ -627,20 +808,38 @@ function editItem(it0, isNew) {
   const it = JSON.parse(JSON.stringify(it0));
   const draw = (box) => {
     const meas = it.kind === "meres";
+    const ro = !isNew && !canEdit(it);
+    const task = TASKS.includes(it.kind);
+    const cms = (it.data.comments || []).concat(it._newc ? [it._newc] : []);
     box.innerHTML = `<h3>${isNew ? "Új " + KIND[it.kind].t.toLowerCase() : KIND[it.kind].t}</h3>
-      ${it.kind !== "ajanlat" ? `<div class="seg" id="kseg">${["hiba", "feladat", "foto", "meres", "jegyzet"].map((k) => `<button data-k="${k}" class="${k === it.kind ? "on" : ""}">${KIND[k].t}</button>`).join("")}</div>` : ""}
+      ${!ro && it.kind !== "ajanlat" ? `<div class="seg" id="kseg">${["hiba", "feladat", "munkavedelem", "foto", "meres", "jegyzet"].filter((k) => k === it.kind || (isNew && canCreate(k))).map((k) => `<button data-k="${k}" class="${k === it.kind ? "on" : ""}">${KIND[k].t}</button>`).join("")}</div>` : ""}
       <label class="f">Helyiség</label><select id="room">${roomOptions(it.room)}</select>
       ${meas ? `<label class="f">Mit mértél?</label><select id="fld">${Object.entries(FIELDS).map(([k, v]) => `<option value="${k}" ${k === (it.data.field || "h") ? "selected" : ""}>${v[0]}${v[1] ? ` (${v[1]})` : ""}</option>`).join("")}</select>
         <div id="lblrow" ${["len", "other"].includes(it.data.field) ? "" : "hidden"}><label class="f">Megnevezés (pl. északi fal)</label><input id="lbl" type="text" value="${esc(it.data.label || "")}"></div>
-        <label class="f">Érték</label><input id="val" inputmode="decimal" placeholder="pl. 2,65" value="${it.data.value === null || it.data.value === undefined ? "" : esc(Q.fmtNum(it.data.value, 3))}">
+        <label class="f">Érték</label><input id="val" inputmode="decimal" placeholder="${it.data.est ? `rajz szerint kb. ${esc(Q.fmtNum(it.data.est, 2))}` : "pl. 2,65"}" value="${it.data.value === null || it.data.value === undefined ? "" : esc(Q.fmtNum(it.data.value, 3))}">
+        ${it.data.est ? `<p class="mute">A rajz szerint kb. ${esc(Q.fmtNum(it.data.est, 2))} m – írd be a helyszínen mért értéket.</p>` : ""}
         <p class="mute" id="mhint"></p>` : ""}
       <label class="f">${meas ? "Megjegyzés" : "Leírás"}</label><textarea id="txt" placeholder="${esc(KIND[it.kind].d)}">${esc(it.text)}</textarea>
       <label class="f">Fotók</label><div class="photos" id="phs"></div>
       <div class="row" style="margin-top:8px"><button class="btn" id="cam1">📷 Fotó</button><button class="btn" id="gal1">Galéria</button></div>
-      ${it.kind === "hiba" || it.kind === "feladat" ? `<div class="row" style="margin-top:14px"><div class="row" style="flex:none;gap:10px" id="donebox"><span class="check ${it.status === "kesz" ? "on" : ""}" id="done">✓</span><span>Kész / javítva</span></div></div>` : ""}
+      ${task ? `<p style="margin-top:14px">Állapot: <b id="stt">${esc(ST_TXT[it.status] || it.status)}</b></p>
+        <div class="row">${it.status !== "kesz" && canClose(it) ? `<button class="btn" data-st="kesz">✓ Lezárás${it.status === "keszre" ? " (elfogadom)" : ""}</button>` : ""}
+        ${it.status === "nyitott" && PM().report && !isNew ? `<button class="btn" data-st="keszre">Készre jelentem</button>` : ""}
+        ${it.status !== "nyitott" && canClose(it) ? `<button class="btn" data-st="nyitott">Újranyitás</button>` : ""}</div>` : ""}
+      ${!isNew && (cms.length || PM().comment || PM().report) ? `<label class="f">Megjegyzések</label>${cms.map((c) => `<div class="t2" style="margin:4px 0"><b>${esc(c.by || "")}</b>${c.role ? ` (${esc(ROLE_NAMES[c.role] || c.role)})` : ""}: ${esc(c.text)} <span class="mute">${fmtDate(c.t)}</span></div>`).join("")}
+        ${PM().comment || PM().report ? `<div class="row"><input id="cmt" type="text" placeholder="Megjegyzés hozzáadása"><button class="btn" id="cmtb" style="flex:none">+</button></div>` : ""}` : ""}
       ${it.x !== null && it.x !== undefined ? "" : `<p class="mute">Nincs az alaprajzon (helyiséghez vagy a projekthez tartozik).</p>`}
-      <div class="row" style="margin-top:16px">${isNew ? "" : `<button class="btn danger" id="del">Törlés</button>`}<button class="btn pri" id="ok">Mentés</button></div>
-      <p class="mute" style="margin-top:10px">${isNew ? "" : `Felvéve: ${fmtDate(it.created)} · ${it.by === "gep" ? "a gépen" : "telefonon"}`}</p>`;
+      <div class="row" style="margin-top:16px">${isNew || !(isMine(it) || PM().delete_any) ? "" : `<button class="btn danger" id="del">Törlés</button>`}<button class="btn pri" id="ok">Mentés</button></div>
+      <p class="mute" style="margin-top:10px">${isNew ? "" : `Felvéve: ${fmtDate(it.created)} · ${it.by === "gep" ? "a gépen" : "telefonon"}${it.data._author ? " · " + esc(it.data._author) : ""}`}</p>`;
+    if (ro) $$("#room, #fld, #val, #lbl, #txt, #cam1, #gal1", box).forEach((el) => { el.disabled = true; });
+    $$("[data-st]", box).forEach((b) => (b.onclick = () => { grab(box); it.status = b.dataset.st; $("#stt", box).textContent = ST_TXT[it.status] + " (mentésre vár)"; $$("[data-st]", box).forEach((x) => { x.disabled = x === b; }); }));
+    if ($("#cmtb", box)) $("#cmtb", box).onclick = () => {
+      const t = $("#cmt", box).value.trim();
+      if (!t) return;
+      grab(box);
+      it.data.comments = (it.data.comments || []).concat([{ t: Date.now(), by: S.cred.email, role: ROLE(), text: t }]);
+      draw(box);
+    };
     $$("#kseg button", box).forEach((b) => (b.onclick = () => { grab(box); it.kind = b.dataset.k; if (it.kind === "meres" && !it.data.field) it.data = { field: "h", value: null }; draw(box); }));
     $("#room", box).onchange = (e) => {
       if (e.target.value === "__new") {
@@ -661,7 +860,6 @@ function editItem(it0, isNew) {
     drawPhotos(box);
     $("#cam1", box).onclick = async () => { grab(box); for (const f of await pickPhoto(true)) it.photos.push(await storeLocalPhoto(f)); drawPhotos(box); };
     $("#gal1", box).onclick = async () => { grab(box); for (const f of await pickPhoto(false)) it.photos.push(await storeLocalPhoto(f)); drawPhotos(box); };
-    if ($("#donebox", box)) $("#donebox", box).onclick = () => { it.status = it.status === "kesz" ? "nyitott" : "kesz"; $("#done", box).classList.toggle("on", it.status === "kesz"); };
     if ($("#del", box)) $("#del", box).onclick = async () => {
       if (!confirm("Törlöd ezt a bejegyzést (a gépről is)?")) return;
       it.deleted = 1; closeSheet(); await saveItem(it); toast("Törölve.");
@@ -676,12 +874,17 @@ function editItem(it0, isNew) {
     };
   };
   const grab = (box, keepRoom) => {
+    if ($("#cmt", box) && $("#cmt", box).value.trim()) {       // be nem küldött megjegyzés se vesszen el
+      it.data.comments = (it.data.comments || []).concat([{ t: Date.now(), by: S.cred.email, role: ROLE(), text: $("#cmt", box).value.trim() }]);
+      $("#cmt", box).value = "";
+    }
     if (!keepRoom && $("#room", box) && $("#room", box).value !== "__new") it.room = $("#room", box).value;
     if ($("#txt", box)) it.text = $("#txt", box).value.trim();
     if ($("#fld", box)) {
       it.data.field = $("#fld", box).value;
       it.data.value = numIn($("#val", box).value);
       it.data.label = ["len", "other"].includes(it.data.field) ? $("#lbl", box).value.trim() : "";
+      if (!["len", "other"].includes(it.data.field)) { delete it.data.a; delete it.data.b; }
     }
   };
   const drawPhotos = async (box) => {
@@ -743,11 +946,11 @@ function roomSheet(r) {
       <span>Belmagasság</span><b>${mv(r, "h", "m")}</b><span>Nettó falfelület</span><b>${mv(r, "wall", "m²")}</b>
       <span>Ajtók / ablakok</span><b>${r.doors ?? "–"} / ${r.windows ?? "–"}</b>${r.stated ? `<span>Terv szerint</span><b>${fnum(r.stated)} m²</b>` : ""}
     </div>
-    <h3>Mérés rögzítése</h3>
+    ${canCreate("meres") ? `<h3>Mérés rögzítése</h3>
     <div class="row"><button class="btn" data-f="h">Belmagasság</button><button class="btn" data-f="floor">Terület</button></div>
-    <div class="row" style="margin-top:8px"><button class="btn" data-f="per">Kerület</button><button class="btn" data-f="len">Falhossz</button></div>
+    <div class="row" style="margin-top:8px"><button class="btn" data-f="per">Kerület</button><button class="btn" data-f="len">Falhossz</button></div>` : ""}
     <h3 style="margin-top:16px">Bejegyzések</h3>
-    <div class="row"><button class="btn" id="rh">+ Hiba</button><button class="btn" id="rf">📷 Fotó</button><button class="btn" id="rt">+ Feladat</button></div>
+    <div class="row">${canCreate("hiba") ? `<button class="btn" id="rh">+ Hiba</button>` : ""}<button class="btn" id="rf">📷 Fotó</button>${canCreate("feladat") ? `<button class="btn" id="rt">+ Feladat</button>` : ""}</div>
     <div class="list" style="margin-top:10px">${its.map(itemCard).join("") || `<p class="mute">Még nincs bejegyzés.</p>`}</div>
     ${r.page >= 0 ? `<button class="btn wide" id="show">Megmutatás az alaprajzon</button>` : ""}`, (box) => {
     const at = () => {
@@ -764,9 +967,9 @@ function roomSheet(r) {
       if (k === "foto") for (const f of await pickPhoto(true)) it.photos.push(await storeLocalPhoto(f));
       editItem(it, true);
     };
-    $("#rh", box).onclick = () => quick("hiba");
+    if ($("#rh", box)) $("#rh", box).onclick = () => quick("hiba");
     $("#rf", box).onclick = () => quick("foto");
-    $("#rt", box).onclick = () => quick("feladat");
+    if ($("#rt", box)) $("#rt", box).onclick = () => quick("feladat");
     bindItemCards(box);
     if ($("#show", box)) $("#show", box).onclick = () => {
       closeSheet();
@@ -793,12 +996,12 @@ function itemDesc(it) {
   return it.text || (it.photos && it.photos.length ? `${it.photos.length} fotó` : "");
 }
 function itemCard(it) {
-  const done = it.status === "kesz";
-  const canDone = it.kind === "hiba" || it.kind === "feladat";
+  const done = it.status === "kesz", rep = it.status === "keszre";
+  const canDone = TASKS.includes(it.kind) && (canClose(it) || (PM().report && it.status === "nyitott"));
   return `<div class="it ${done ? "done" : ""}" data-item="${esc(it.id)}">
     <span class="badge k-${it.kind}">${done ? "✓" : KIND[it.kind].l}</span>
     <div class="main"><div class="t1">${esc(KIND[it.kind].t)}${it.room ? " · " + esc(it.room) : ""}</div>
-      <div class="t2">${esc(itemDesc(it))}</div><div class="t2">${fmtDate(it.created)}${it.by === "gep" ? " · a gépről" : ""}${S.dirty.has(it.id) ? " · ⟳ még nincs feltöltve" : ""}</div></div>
+      <div class="t2">${esc(itemDesc(it))}</div>${rep ? `<div class="t2" style="color:var(--foto)"><b>Készre jelentve – elfogadásra vár</b></div>` : ""}<div class="t2">${fmtDate(it.created)}${it.by === "gep" ? " · a gépről" : ""}${(it.data || {})._author && it.data._author !== S.cred.email ? " · " + esc(it.data._author) : ""}${S.dirty.has(it.id) ? " · ⟳ még nincs feltöltve" : ""}</div></div>
     ${it.photos && it.photos.length ? `<img class="thumb" data-ph="${esc(it.photos[0])}" alt="">` : ""}
     ${canDone ? `<span class="check ${done ? "on" : ""}" data-done="${esc(it.id)}">✓</span>` : ""}</div>`;
 }
@@ -807,9 +1010,9 @@ function bindItemCards(root) {
   $$("[data-done]", root).forEach((c) => (c.onclick = async (e) => {
     e.stopPropagation();
     const it = JSON.parse(JSON.stringify(S.items[c.dataset.done]));
-    it.status = it.status === "kesz" ? "nyitott" : "kesz";
+    it.status = canClose(it) ? (it.status === "kesz" ? "nyitott" : "kesz") : "keszre";
     await saveItem(it);
-    toast(it.status === "kesz" ? "Késznek jelölve." : "Újranyitva.");
+    toast(it.status === "kesz" ? "Lezárva." : it.status === "keszre" ? "Készre jelentve – elfogadásra vár." : "Újranyitva.");
   }));
   $$("[data-item]", root).forEach((el) => (el.onclick = () => {
     const it = S.items[el.dataset.item];
@@ -820,7 +1023,8 @@ function bindItemCards(root) {
   }));
 }
 function renderItems() {
-  const F = { open: ["Nyitott", (it) => (it.kind === "hiba" || it.kind === "feladat") && it.status !== "kesz"],
+  const F = { open: ["Nyitott", (it) => TASKS.includes(it.kind) && it.status !== "kesz"],
+              keszre: ["Elfogadásra vár", (it) => it.status === "keszre"], munkavedelem: ["Munkavédelem", (it) => it.kind === "munkavedelem"],
               all: ["Mind", () => true], hiba: ["Hibák", (it) => it.kind === "hiba"], feladat: ["Feladatok", (it) => it.kind === "feladat"],
               foto: ["Fotók", (it) => it.photos && it.photos.length], meres: ["Mérések", (it) => it.kind === "meres"],
               jegyzet: ["Megjegyzések", (it) => it.kind === "jegyzet"], kesz: ["Kész", (it) => it.status === "kesz"],
@@ -831,10 +1035,11 @@ function renderItems() {
   $("#main").innerHTML = `<div class="pad">
     <h2>Hibalista <span class="mute">· ${nOpen} nyitott</span></h2>
     <div class="chips">${Object.entries(F).map(([k, v]) => `<button class="chip ${k === S.filter ? "on" : ""}" data-f="${k}">${v[0]}</button>`).join("")}</div>
-    <div class="row" style="margin-bottom:12px"><button class="btn" id="newi">+ Új bejegyzés</button><button class="btn" id="pdfi">Hibalista PDF</button></div>
+    <div class="row" style="margin-bottom:12px">${PM().create.some((k) => k !== "ajanlat") ? `<button class="btn" id="newi">+ Új bejegyzés</button>` : ""}<button class="btn" id="pdfi">Hibalista PDF</button><button class="btn" id="mbr">👥 Szereplők</button></div>
     <div class="list">${list.map(itemCard).join("") || `<div class="empty">Nincs ilyen bejegyzés.<br>Az alaprajzon koppintva vehetsz fel hibát, feladatot, fotót.</div>`}</div></div>`;
   $$(".chip").forEach((c) => (c.onclick = () => { S.filter = c.dataset.f; renderItems(); }));
-  $("#newi").onclick = () => addMenu({ pid: "", x: null, y: null, room: "" });
+  if ($("#newi")) $("#newi").onclick = () => addMenu({ pid: "", x: null, y: null, room: "" });
+  $("#mbr").onclick = () => membersSheet();
   $("#pdfi").onclick = () => defectPdf();
   bindItemCards($("#main"));
 }
@@ -1156,7 +1361,12 @@ async function defectPdf() {
 function renderMats() {
   const has = S.quote && Object.keys(S.quote).length;
   const doc = buildDoc.call(null, S.quote || (S.quote = { sel: {}, header: {}, discount: 0, qty: {}, off: [], extra: [] }));
-  const mats = Q.materials(doc);
+  const E = LS.get("matsed:" + S.proj.id, { q: {}, off: {}, extra: [], note: "", to: "" });   // a kiküldés előtti pontosítás
+  const mats = Q.materials(doc).filter((m) => !E.off[m.key + "|" + m.unit]).map((m) => {
+    const k = m.key + "|" + m.unit, q = E.q[k];
+    if (q === undefined) return m;
+    return m.packs !== null ? { ...m, packs: q, edited: true } : { ...m, buy: q, edited: true };
+  }).concat(E.extra.map((x, i) => ({ key: "x" + i, unit: x.unit || "db", name: x.name, packs: null, buy: x.qty, qty: x.qty, cost: 0, rooms: ["kézzel hozzáadva"], extra: i })));
   const got = LS.get("got:" + S.proj.id, {});
   const done = mats.filter((m) => got[m.key + "|" + m.unit]).length;
   $("#main").innerHTML = `<div class="pad">
@@ -1168,18 +1378,52 @@ function renderMats() {
       return `<div class="it ${on ? "done" : ""}" data-k="${esc(k)}"><span class="check ${on ? "on" : ""}">✓</span><div class="main">
         <div class="t1">${esc(m.name)}</div>
         <div class="t2"><b>${m.packs !== null ? `${m.packs} ${esc(m.pack_name || "kiszerelés")}` : `${Q.fmtNum(m.buy)} ${esc(m.unit)}`}</b>
-        ${m.packs !== null ? ` (${Q.fmtNum(m.buy)} ${esc(m.unit)}; kell ${Q.fmtNum(m.qty)})` : ""}${m.price ? ` · kb. ${Q.fmtFt(m.cost)}` : ""}</div>
+        ${m.packs !== null && !m.edited ? ` (${Q.fmtNum(m.buy)} ${esc(m.unit)}; kell ${Q.fmtNum(m.qty)})` : ""}${m.edited ? " · <b>módosítva</b>" : ""}${m.price && !m.edited ? ` · kb. ${Q.fmtFt(m.cost)}` : ""}</div>
         <div class="t2">${esc(m.rooms.join(", "))}</div></div></div>`;
     }).join("") || `<div class="empty">Nincs anyag – válassz sablont az Ajánlat fülön.</div>`}</div>
     ${mats.length ? `<div class="card"><div class="tot big"><span>Becsült anyagköltség</span><span>${Q.fmtFt(mats.reduce((s, m) => s + m.cost, 0))}</span></div></div>
-    <button class="btn acc wide" id="sh">Lista megosztása (üzenet, e-mail)</button>
+    <button class="btn wide" id="ed">✎ Lista pontosítása kiküldés előtt</button>
+    ${E.note ? `<p class="mute">Megjegyzés: ${esc(E.note)}</p>` : ""}
+    ${PM().send_mats ? `<button class="btn acc wide" id="sh" style="margin-top:8px">Lista kiküldése (üzenet, e-mail)</button>`
+      : `<p class="mute">Az anyaglistát az építésvezető vagy a projektvezető küldheti ki (műszaki előkészítő csak külön engedéllyel).</p>`}
     <button class="btn wide" id="clr" style="margin-top:8px">Pipák törlése</button>` : ""}</div>`;
   $$(".it[data-k]").forEach((el) => (el.onclick = () => { got[el.dataset.k] = !got[el.dataset.k]; LS.set("got:" + S.proj.id, got); renderMats(); }));
   if ($("#sh")) $("#sh").onclick = () => {
-    const t = `Anyaglista – ${S.snap.name}\n\n` + mats.map((m) => `${got[m.key + "|" + m.unit] ? "✓" : "☐"} ${m.name}: ${m.packs !== null ? `${m.packs} ${m.pack_name || "kiszerelés"} (${Q.fmtNum(m.buy)} ${m.unit})` : `${Q.fmtNum(m.buy)} ${m.unit}`}`).join("\n");
+    const t = `Anyaglista – ${S.snap.name}${E.to ? "\nCímzett: " + E.to : ""}\n\n` + mats.map((m) => `${got[m.key + "|" + m.unit] ? "✓" : "☐"} ${m.name}: ${m.packs !== null ? `${m.packs} ${m.pack_name || "kiszerelés"} (${Q.fmtNum(m.buy)} ${m.unit})` : `${Q.fmtNum(m.buy)} ${m.unit}`}`).join("\n") + (E.note ? `\n\nMegjegyzés: ${E.note}` : "");
     shareText(t, "Anyaglista");
   };
   if ($("#clr")) $("#clr").onclick = () => { LS.set("got:" + S.proj.id, {}); renderMats(); };
+  if ($("#ed")) $("#ed").onclick = () => matsEdit(Q.materials(doc), E);
+}
+function matsEdit(all, E) {
+  sheet(`<h3>Anyaglista pontosítása</h3><p class="mute">Írd át a mennyiséget, vedd ki a felesleges tételt, vagy adj hozzá újat. A számított érték marad, ha üresen hagyod.</p>
+    <div class="list">${all.map((m) => { const k = m.key + "|" + m.unit, off = !!E.off[k];
+      return `<div class="it" data-k="${esc(k)}"><div class="main"><div class="t1" style="${off ? "text-decoration:line-through" : ""}">${esc(m.name)}</div>
+        <div class="row" style="margin-top:6px"><input data-q inputmode="decimal" placeholder="${esc(Q.fmtNum(m.packs !== null ? m.packs : m.buy))}" value="${E.q[k] === undefined ? "" : esc(Q.fmtNum(E.q[k]))}">
+        <span style="flex:none">${esc(m.packs !== null ? m.pack_name || "kiszerelés" : m.unit)}</span><button class="btn" data-off style="flex:none">${off ? "Vissza" : "Kivesz"}</button></div></div></div>`; }).join("")}
+      ${E.extra.map((x, i) => `<div class="it"><div class="main"><div class="t1">${esc(x.name)}</div><div class="t2">${esc(Q.fmtNum(x.qty))} ${esc(x.unit)}</div></div><button class="btn danger" data-xd="${i}" style="flex:none">×</button></div>`).join("")}</div>
+    <h3>Új tétel</h3><div class="row"><input id="xn" type="text" placeholder="megnevezés"><input id="xq" inputmode="decimal" placeholder="menny." style="max-width:80px"><input id="xu" type="text" placeholder="egység" style="max-width:70px"></div>
+    <button class="btn wide" id="xa" style="margin-top:8px">+ Hozzáadás</button>
+    <label class="f">Címzett (pl. beszállító, telep)</label><input id="to" type="text" value="${esc(E.to)}">
+    <label class="f">Megjegyzés a listához</label><textarea id="nt">${esc(E.note)}</textarea>
+    <div class="row" style="margin-top:12px"><button class="btn" id="rs">Alaphelyzet</button><button class="btn pri" id="ok">Kész</button></div>`, (box) => {
+    const grab = () => {
+      $$(".it[data-k]", box).forEach((el) => { const v = numIn($("[data-q]", el).value); if (Number.isFinite(v)) E.q[el.dataset.k] = v; else delete E.q[el.dataset.k]; });
+      E.to = $("#to", box).value.trim(); E.note = $("#nt", box).value.trim();
+    };
+    const save = () => LS.set("matsed:" + S.proj.id, E);
+    const again = () => { save(); closeSheet(); matsEdit(all, E); };
+    $$("[data-off]", box).forEach((b) => (b.onclick = () => { grab(); const k = b.closest("[data-k]").dataset.k; if (E.off[k]) delete E.off[k]; else E.off[k] = true; again(); }));
+    $$("[data-xd]", box).forEach((b) => (b.onclick = () => { grab(); E.extra.splice(+b.dataset.xd, 1); again(); }));
+    $("#xa", box).onclick = () => {
+      grab();
+      const n = $("#xn", box).value.trim(), q = numIn($("#xq", box).value);
+      if (!n || !Number.isFinite(q)) return toast("Add meg a megnevezést és a mennyiséget.");
+      E.extra.push({ name: n, qty: q, unit: $("#xu", box).value.trim() || "db" }); again();
+    };
+    $("#rs", box).onclick = () => { if (!confirm("Minden módosítást elvetsz a listán?")) return; LS.set("matsed:" + S.proj.id, { q: {}, off: {}, extra: [], note: "", to: "" }); closeSheet(); renderMats(); };
+    $("#ok", box).onclick = () => { grab(); save(); closeSheet(); renderMats(); };
+  });
 }
 
 // ------------------------------------------------------------------ indulás
@@ -1198,6 +1442,220 @@ function verNewer(a, b) {
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0); }
   return false;
 }
+// ------------------------------------------------------------------ 1.2: rajzverziók (rajz a tervre, jóváhagyás, kiadott változatok)
+// A tervező / építésvezető a tervre rajzol (szabadkézi vonal, felirat), és jóváhagyásra küldi. A tervezőét a projektvezető,
+// az építésvezetőét a tervező, a projektvezető vagy a műszaki ellenőr hagyja jóvá. A jóváhagyott rajz kiadott változat:
+// mindenkinél megjelenik a terven (narancs réteg). A tervező gépről küldött tervváltozata is itt bírálható el.
+const REV_ST = { jovahagyasra: ["jóváhagyásra vár", "#e37400"], jovahagyva: ["kiadva", "#188038"], elutasitva: ["elutasítva", "#d93025"], visszavont: ["visszavonva", "#9aa0a6"] };
+const DRAW_COLS = ["#e8710a", "#d93025", "#1a73e8", "#188038"];
+async function loadRevs(quiet) {
+  if (!S.proj) return;
+  const pid = S.proj.id;
+  try {
+    const j = await api("revs", { project: pid });
+    if (!S.proj || S.proj.id !== pid) return;
+    const old = JSON.stringify(S.revs || []);
+    S.revs = j.revs; S.revVer = j.version; LS.set("revs:" + pid, { revs: j.revs, version: j.version });
+    if (old !== JSON.stringify(j.revs)) { if (S.tab === "revs" && $("#sheet").hidden) renderRevs(); else if (S.tab === "plan") renderPlanOverlay(); }
+  } catch (e) { if (!quiet) toast("Rajzverziók: " + e.message); }
+}
+function revSvg(rev, pg, k, preview) {
+  const d = rev.data || {}, W = pg.w, H = pg.h;
+  let h = "";
+  for (const s of d.strokes || []) {
+    if (s.pid !== pg.pid) continue;
+    h += `<polyline points="${s.pts.map((p) => `${p[0] * W},${p[1] * H}`).join(" ")}" fill="none" stroke="${s.c}" stroke-width="${(s.w || 3) * (preview ? 1.4 : 1) * k}" stroke-linecap="round" stroke-linejoin="round" opacity="${preview ? 1 : 0.85}"${preview ? ` stroke-dasharray="${8 * k} ${4 * k}"` : ""}/>`;
+  }
+  for (const t of d.texts || []) {
+    if (t.pid !== pg.pid) continue;
+    h += `<text x="${t.x * W}" y="${t.y * H}" font-size="${15 * k}" fill="${t.c}" font-weight="700" paint-order="stroke" stroke="#fff" stroke-width="${4 * k}">${esc(t.t)}</text>`;
+  }
+  return h;
+}
+function revOverlay(pg, k) {
+  // a kiadott rajzok (réteg), az előnézet és a most készülő rajz
+  let h = "";
+  if (S.revLayer !== false) for (const r of S.revs || []) if (r.status === "jovahagyva" && r.kind === "rajz" && (!S.prev || S.prev.id !== r.id)) h += revSvg(r, pg, k);
+  if (S.prev && S.prev.kind === "rajz") h += revSvg(S.prev, pg, k, true);
+  if (S.draw) h += revSvg({ data: S.draw }, pg, k) + (S.stroke ? revSvg({ data: { strokes: [S.stroke] } }, pg, k) : "");
+  return h;
+}
+function drawBar() {
+  const D = S.draw;
+  return `<div class="plan-bar draw-bar">
+    <button class="btn ${D.tool === "pen" ? "pri" : ""}" id="dpen">✎</button>
+    <button class="btn ${D.tool === "text" ? "pri" : ""}" id="dtxt">T</button>
+    <button class="btn" id="dcol"><span style="display:inline-block;width:16px;height:16px;border-radius:50%;background:${D.c}"></span></button>
+    <button class="btn" id="dundo">↶</button>
+    <button class="btn" id="dno">Mégse</button>
+    <button class="btn acc" id="dok">Kész</button></div>`;
+}
+function bindDrawBar() {
+  const D = S.draw;
+  $("#dpen").onclick = () => { D.tool = "pen"; renderPlan(); };
+  $("#dtxt").onclick = () => { D.tool = "text"; renderPlan(); toast("Koppints oda, ahová a feliratot írnád."); };
+  $("#dcol").onclick = () => { D.c = DRAW_COLS[(DRAW_COLS.indexOf(D.c) + 1) % DRAW_COLS.length]; renderPlan(); };
+  $("#dundo").onclick = () => {
+    const last = D.order.pop();
+    if (last) D[last].pop();
+    renderPlanOverlay();
+  };
+  $("#dno").onclick = () => {
+    if ((D.strokes.length || D.texts.length) && !confirm("Eldobod a rajzot?")) return;
+    S.draw = null; renderPlan();
+  };
+  $("#dok").onclick = () => submitDrawing();
+}
+function startDraw() {
+  if (!PM().rev_draw) return toast("A te szereped nem rajzolhat a tervre.");
+  S.prev = null; S.mm = false;
+  S.draw = { strokes: [], texts: [], order: [], tool: "pen", c: DRAW_COLS[0] };
+  S.tab = "plan"; renderTab();
+  toast("Rajzolj egy ujjal a tervre (két ujjal nagyítasz). „T”: felirat. Végül „Kész”.", 5000);
+}
+function drawTextAt(pg, ix, iy) {
+  sheet(`<h3>Felirat a tervre</h3><textarea id="dt" rows="3" placeholder="pl. ide kerül az új ajtó (90/210)"></textarea>
+    <div class="row"><button class="btn" id="x">Mégse</button><button class="btn pri" id="ok">Felírom</button></div>`, (box) => {
+    $("#dt", box).focus();
+    $("#x", box).onclick = closeSheet;
+    $("#ok", box).onclick = () => {
+      const t = $("#dt", box).value.trim();
+      if (t) { S.draw.texts.push({ pid: pg.pid, x: Math.round(ix / pg.w * 1e5) / 1e5, y: Math.round(iy / pg.h * 1e5) / 1e5, t, c: S.draw.c }); S.draw.order.push("texts"); }
+      closeSheet(); renderPlanOverlay();
+    };
+  });
+}
+function submitDrawing() {
+  const D = S.draw;
+  if (!D.strokes.length && !D.texts.length) return toast("Még nem rajzoltál semmit.");
+  const pv = ROLE() === "pv";
+  const who = ROLE() === "tervezo" ? "A projektvezető hagyja jóvá." : ROLE() === "ev" ? "A tervező, a projektvezető vagy a műszaki ellenőr hagyja jóvá." : "Projektvezetőként azonnal kiadott változat lesz.";
+  sheet(`<h3>${pv ? "Kiadás új változatként" : "Beküldés jóváhagyásra"}</h3>
+    <label>Rövid cím</label><input id="rt" placeholder="pl. Konyha – falnyílás áthelyezése">
+    <label>Megjegyzés (nem kötelező)</label><textarea id="rn" rows="3"></textarea>
+    <p class="mute">${who}</p>
+    <div class="row"><button class="btn" id="x">Vissza</button><button class="btn pri" id="ok">${pv ? "Kiadom" : "Beküldöm"}</button></div>`, (box) => {
+    $("#x", box).onclick = closeSheet;
+    $("#ok", box).onclick = async () => {
+      const title = $("#rt", box).value.trim();
+      if (!title) return $("#rt", box).focus();
+      $("#ok", box).disabled = true;
+      try {
+        const j = await api("rev_save", { project: S.proj.id, rev: { id: uid(), kind: "rajz", title, note: $("#rn", box).value.trim(), data: { strokes: D.strokes, texts: D.texts } } });
+        closeSheet(); S.draw = null;
+        toast(j.pending ? "Beküldve jóváhagyásra – értesítést kapsz a döntésről." : `Kiadva: ${j.rev.version}. változat.`, 4500);
+        await loadRevs(true); renderPlan();
+      } catch (e) { $("#ok", box).disabled = false; toast(e.message + (navigator.onLine ? "" : " (nincs internet – próbáld újra később)"), 5000); }
+    };
+  });
+}
+async function previewRev(rev) {
+  closeSheet();
+  if (rev.kind === "terv") {
+    try {
+      const sb = await getBlob(rev.snap);
+      S.snapOrig = S.snapOrig || S.snap;
+      S.snap = JSON.parse(await sb.text());
+      if (S.page >= S.snap.pages.length) S.page = 0;
+    } catch (e) { return toast("A tervváltozat nem tölthető le: " + e.message); }
+  } else if (S.snapOrig) { S.snap = S.snapOrig; S.snapOrig = null; }
+  S.prev = rev; S.draw = null; S.tab = "plan"; renderTab();
+  if (rev.kind === "rajz") {
+    const pg = S.snap.pages.findIndex((p) => (rev.data.strokes || []).concat(rev.data.texts || []).some((s) => s.pid === p.pid));
+    if (pg >= 0 && pg !== S.page) { S.page = pg; renderPlan(); }
+  }
+}
+function closePreview() {
+  if (S.snapOrig) { S.snap = S.snapOrig; S.snapOrig = null; if (S.page >= S.snap.pages.length) S.page = 0; }
+  S.prev = null; renderTab();
+}
+function prevBanner() {
+  const r = S.prev;
+  return `<div class="prev-bar"><div><b>Előnézet:</b> ${esc(r.title)} <span class="mute">· ${esc(r.role_name)} · ${esc(REV_ST[r.status] ? REV_ST[r.status][0] : r.status)}</span></div>
+    <div class="row">${r.can_approve ? `<button class="btn" id="pno">Elutasítom</button><button class="btn pri" id="pok">Jóváhagyom</button>` : ""}<button class="btn" id="pcl">Bezár</button></div></div>`;
+}
+function bindPrevBanner() {
+  if (!$("#pcl")) return;
+  $("#pcl").onclick = closePreview;
+  if ($("#pok")) $("#pok").onclick = () => decideRev(S.prev, true);
+  if ($("#pno")) $("#pno").onclick = () => decideRev(S.prev, false);
+}
+function decideRev(rev, ok) {
+  sheet(`<h3>${ok ? "Jóváhagyás és kiadás" : "Elutasítás"}</h3><p><b>${esc(rev.title)}</b> <span class="mute">· ${esc(rev.by)} (${esc(rev.role_name)})</span></p>
+    <p class="mute">${ok ? (rev.kind === "terv" ? "A tervváltozat lesz mindenkinél az aktuális terv." : "A rajz kiadott változatként mindenkinél megjelenik a terven.") : "A szerző értesítést kap az indoklással."}</p>
+    <label>${ok ? "Megjegyzés (nem kötelező)" : "Indoklás"}</label><textarea id="dn" rows="3"></textarea>
+    <div class="row"><button class="btn" id="x">Mégse</button><button class="btn ${ok ? "pri" : "danger"}" id="ok">${ok ? "Jóváhagyom" : "Elutasítom"}</button></div>`, (box) => {
+    $("#x", box).onclick = closeSheet;
+    $("#ok", box).onclick = async () => {
+      $("#ok", box).disabled = true;
+      try {
+        const j = await api("rev_decide", { project: S.proj.id, id: rev.id, approve: ok, note: $("#dn", box).value.trim() });
+        closeSheet();
+        toast(ok ? `Jóváhagyva – ${j.rev.version}. kiadott változat.` : "Elutasítva.", 4000);
+        const wasPlan = rev.kind === "terv" && ok;
+        if (S.prev && S.prev.id === rev.id) { S.snapOrig = null; S.prev = null; }
+        await loadRevs(true);
+        if (wasPlan) return openProject(S.projects ? (S.projects.find((p) => p.id === S.proj.id) || S.proj) : S.proj);
+        renderTab();
+      } catch (e) { $("#ok", box).disabled = false; toast(e.message, 5000); }
+    };
+  });
+}
+function revCard(r) {
+  const st = REV_ST[r.status] || [r.status, "#5f6368"];
+  return `<div class="card rev" data-rev="${esc(r.id)}">
+    <div class="t1"><b>${esc(r.title)}</b>${r.version ? ` <span class="mute">· ${r.version}. változat</span>` : ""}</div>
+    <div class="t2">${r.kind === "terv" ? "📄 Tervváltozat (a gépről)" : "✎ Rajz a tervre"} · ${esc(r.role_name)} · ${esc(r.mine ? "te" : r.by)}</div>
+    <div class="t2"><span class="pill" style="background:${st[1]}">${esc(st[0])}</span> ${fmtDate(r.created)}${r.decided_by ? ` · döntött: ${esc(r.decided_by)}` : ""}</div>
+    ${r.note ? `<div class="t2">${esc(r.note)}</div>` : ""}${r.decision ? `<div class="t2"><i>„${esc(r.decision)}”</i></div>` : ""}
+    ${(r.comments || []).map((c) => `<div class="t2 cm"><b>${esc(c.by)}</b> (${esc(ROLE_NAMES[c.role] || c.role)}): ${esc(c.text)}</div>`).join("")}
+    <div class="row" style="margin-top:8px;flex-wrap:wrap"><button class="btn" data-rv="${esc(r.id)}">Megnézem</button>
+      ${r.can_approve ? `<button class="btn pri" data-ok="${esc(r.id)}">Jóváhagyom</button><button class="btn danger" data-no="${esc(r.id)}">Elutasítom</button>` : ""}
+      <button class="btn" data-cm="${esc(r.id)}">💬</button>
+      ${r.mine && r.status === "jovahagyasra" ? `<button class="btn" data-wd="${esc(r.id)}">Visszavonom</button>` : ""}</div></div>`;
+}
+function renderRevs() {
+  const F = { todo: ["Teendőm", (r) => r.can_approve], wait: ["Jóváhagyásra vár", (r) => r.status === "jovahagyasra"],
+              out: ["Kiadott", (r) => r.status === "jovahagyva"], mine: ["Sajátom", (r) => r.mine], all: ["Mind", () => true] };
+  const revs = S.revs || [];
+  if (!S.revF) S.revF = revs.some((r) => r.can_approve) ? "todo" : "all";
+  const list = revs.filter(F[S.revF][1]);
+  $("#main").innerHTML = `<div class="pad">
+    <h2>Rajzverziók <span class="mute">· ${S.revVer ? `kiadva: ${S.revVer}. változat` : "még nincs kiadott változat"}</span></h2>
+    <div class="chips">${Object.entries(F).map(([k, v]) => `<button class="chip ${k === S.revF ? "on" : ""}" data-f="${k}">${v[0]}${k === "todo" ? ` (${revs.filter(v[1]).length})` : ""}</button>`).join("")}</div>
+    <div class="row" style="margin-bottom:12px">${PM().rev_draw ? `<button class="btn pri" id="nrev">✎ Rajz a tervre</button>` : ""}<button class="btn" id="rrl">↻ Frissítés</button>
+      <button class="btn" id="rlay">Kiadott réteg ${S.revLayer !== false ? "✓" : "✗"}</button></div>
+    <div class="list">${list.map(revCard).join("") || `<div class="empty">Nincs ilyen rajzverzió.${PM().rev_draw ? "<br>A „Rajz a tervre” gombbal javasolhatsz módosítást." : ""}</div>`}</div>
+    ${ROLE() === "tervezo" ? `<p class="mute">Teljes tervváltozatot a gépi programból küldhetsz: Fájl fül > Telefon (helyszín) > Küldés a telefonra – a projektvezető jóváhagyása után frissül mindenkinél.</p>` : ""}</div>`;
+  $$(".chip").forEach((c) => (c.onclick = () => { S.revF = c.dataset.f; renderRevs(); }));
+  if ($("#nrev")) $("#nrev").onclick = startDraw;
+  $("#rrl").onclick = () => loadRevs(false).then(renderRevs);
+  $("#rlay").onclick = () => { S.revLayer = S.revLayer === false; LS.set("revLayer", S.revLayer); renderRevs(); };
+  const by = (id) => revs.find((r) => r.id === id);
+  $$("[data-rv]").forEach((b) => (b.onclick = () => previewRev(by(b.dataset.rv))));
+  $$("[data-ok]").forEach((b) => (b.onclick = () => decideRev(by(b.dataset.ok), true)));
+  $$("[data-no]").forEach((b) => (b.onclick = () => decideRev(by(b.dataset.no), false)));
+  $$("[data-wd]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Visszavonod ezt a verziót?")) return;
+    try { await api("rev_save", { project: S.proj.id, id: b.dataset.wd, withdraw: true }); toast("Visszavonva."); await loadRevs(true); renderRevs(); }
+    catch (e) { toast(e.message); }
+  }));
+  $$("[data-cm]").forEach((b) => (b.onclick = () => {
+    const r = by(b.dataset.cm);
+    sheet(`<h3>Megjegyzés – ${esc(r.title)}</h3><textarea id="ct" rows="4"></textarea>
+      <div class="row"><button class="btn" id="x">Mégse</button><button class="btn pri" id="ok">Küldés</button></div>`, (box) => {
+      $("#ct", box).focus();
+      $("#x", box).onclick = closeSheet;
+      $("#ok", box).onclick = async () => {
+        const text = $("#ct", box).value.trim();
+        if (!text) return;
+        try { await api("rev_comment", { project: S.proj.id, id: r.id, text }); closeSheet(); toast("Elküldve."); await loadRevs(true); renderRevs(); }
+        catch (e) { toast(e.message); }
+      };
+    });
+  }));
+}
+
 async function checkUpdate() {
   // az Android-alkalmazás magától nem frissül: ha a szerver újabbat jelez, felajánljuk a letöltést
   if (!NATIVE || !navigator.onLine) return;
