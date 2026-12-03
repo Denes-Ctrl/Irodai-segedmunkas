@@ -105,3 +105,5 @@ table.q tr.grp td { font-weight: 700; background: var(--bg); }
 .empty { text-align: center; color: var(--mute); padding: 40px 10px; }
 .login { max-width: 420px; margin: 0 auto; padding: 30px 18px; }
 .login img { width: 84px; height: 84px; display: block; margin: 10px auto 8px; }
+.k-munkavedelem { background: #b06000; }
+#tabs button[hidden] { display: none; }
