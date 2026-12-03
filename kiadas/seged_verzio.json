@@ -1,7 +1,7 @@
 {
- "version": "63",
- "zip": "falszamolo_v63.zip",
- "sha256": "268490b38a7051be4ad5b81cf65a9975f064c36839262e514eaa0d3aa23896af",
- "notes": "Telefonos alkalmazás: Küldés a telefonra, helyszíni hibák, fotók, mérések és árajánlatok a gépen",
+ "version": "65",
+ "zip": "falszamolo_v65.zip",
+ "sha256": "58e8eb0708687d1fecdec7363a9fc745b8af2892ef03fbe62781047de1112f88",
+ "notes": "Rajzverziók: tervezői és építésvezetői rajzok jóváhagyása, kiadott változatok, közös projektek és szerepek (64+65)",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
