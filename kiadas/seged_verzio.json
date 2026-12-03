@@ -1,7 +1,7 @@
 {
- "version": "62",
- "zip": "falszamolo_v62.zip",
- "sha256": "3a45f005aa54ef27a842c4eab1a78591b1d3779d1d370bd7efa4162c0921fcb2",
- "notes": "Gombok egy helyen, közös felismerési szabályok és ajtólista, ajtó nem szakítja meg a falat, munkalépés-sáv, teendők, jelmagyarázat, késleltetett súgóbuborékok, irodaprofil-kezelő, Claude: személyre szabott felismerés.",
+ "version": "63",
+ "zip": "falszamolo_v63.zip",
+ "sha256": "268490b38a7051be4ad5b81cf65a9975f064c36839262e514eaa0d3aa23896af",
+ "notes": "Telefonos alkalmazás: Küldés a telefonra, helyszíni hibák, fotók, mérések és árajánlatok a gépen",
  "account_url": "https://seged-fiok.kdezsaias.workers.dev"
 }
