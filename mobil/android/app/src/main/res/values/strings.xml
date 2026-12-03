@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Segédmunkás</string>
+    <string name="title_activity_main">Segédmunkás</string>
+    <string name="package_name">hu.segedmunkas.helyszin</string>
+    <string name="custom_url_scheme">hu.segedmunkas.helyszin</string>
+</resources>

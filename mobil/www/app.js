@@ -1,0 +1,1218 @@
+// Irodai Segédmunkás – telefonos alkalmazás (mobil 1.0): helyszíni felmérés, hibalista, árajánlat, anyaglista.
+// A gépi program „Küldés a telefonra” paranccsal tölti fel a projektet; itt nézzük, és helyszíni bejegyzéseket adunk hozzá.
+// Internet nélkül is működik: a projekt és a bejegyzések a telefonon is megmaradnak, és a következő kapcsolatkor
+// szinkronizálódnak.
+"use strict";
+const VERSION = "1.0";
+// Android-alkalmazásként (Capacitor) a szerver más címen van; böngészőben ugyanazon a címen
+const CAP = window.Capacitor;
+const NATIVE = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
+const BASE = NATIVE ? "https://seged-fiok.kdezsaias.workers.dev" : "";
+const NP = NATIVE ? { Share: CAP.registerPlugin("Share"), Filesystem: CAP.registerPlugin("Filesystem"), App: CAP.registerPlugin("App") } : {};
+const KIND = {
+  hiba: { t: "Hiba", l: "!", d: "pl. repedés, beázás" }, feladat: { t: "Feladat", l: "F", d: "elvégzendő munka" },
+  foto: { t: "Fotó", l: "K", d: "kép megjegyzéssel" }, meres: { t: "Mérés", l: "M", d: "kézi méret" },
+  jegyzet: { t: "Megjegyzés", l: "J", d: "szöveges jegyzet" }, ajanlat: { t: "Árajánlat", l: "Á", d: "" },
+};
+const FIELDS = { h: ["Belmagasság", "m"], floor: ["Padlóterület", "m²"], per: ["Kerület", "m"], wall: ["Nettó falfelület", "m²"],
+                 len: ["Falhossz / távolság", "m"], other: ["Egyéb méret", ""] };
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const uid = () => "m" + [...crypto.getRandomValues(new Uint8Array(10))].map((x) => x.toString(16).padStart(2, "0")).join("");
+const fmtDate = (ms) => { const d = new Date(ms || 0); return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}. ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+const fnum = (v, nd = 2) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? "–" : Q.fmtNum(Number(v), nd));
+
+// ------------------------------------------------------------------ helyi tár (IndexedDB)
+const DB = (() => {
+  let dbp = null;
+  function open() {
+    if (!dbp) dbp = new Promise((res, rej) => {
+      const r = indexedDB.open("seged-mobil", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("kv");
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    return dbp;
+  }
+  async function tx(mode, fn) {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction("kv", mode);
+      const st = t.objectStore("kv");
+      const r = fn(st);
+      t.oncomplete = () => res(r && "result" in r ? r.result : undefined);
+      t.onerror = () => rej(t.error);
+    });
+  }
+  return {
+    get: (k) => tx("readonly", (s) => s.get(k)),
+    set: (k, v) => tx("readwrite", (s) => s.put(v, k)),
+    del: (k) => tx("readwrite", (s) => s.delete(k)),
+  };
+})();
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* tele / tiltva */ } },
+};
+
+// ------------------------------------------------------------------ szerver
+const S = { cred: LS.get("cred", null), projects: null, proj: null, snap: null, items: {}, dirty: new Set(), page: 0, tab: "plan",
+            imgUrls: {}, filter: "open", quote: null, syncing: false, lastSync: 0, online: navigator.onLine };
+
+async function api(cmd, body) {
+  const r = await fetch(BASE + "/api/m/" + cmd, { method: "POST", headers: { "content-type": "application/json" },
+                                          body: JSON.stringify(Object.assign({}, body || {}, { email: S.cred.email, auth: S.cred.auth })) });
+  let j;
+  try { j = await r.json(); } catch (e) { throw new Error("A szerver válasza nem olvasható."); }
+  if (!j.ok) { const e = new Error(j.msg || "Hiba"); e.code = j.code; throw e; }
+  return j;
+}
+async function putBlob(blob, kind, project) {
+  const r = await fetch(BASE + "/api/m/blob", { method: "PUT", body: blob, headers: { "content-type": blob.type || "image/jpeg",
+    "x-email": S.cred.email, "x-auth": S.cred.auth, "x-kind": kind, "x-project": project || "" } });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.msg || "Feltöltési hiba");
+  return j.id;
+}
+async function getBlob(id) {
+  const c = await DB.get("blob:" + id);
+  if (c) return c;
+  const r = await fetch(BASE + "/api/m/blob_get", { method: "POST", headers: { "content-type": "application/json" },
+                                            body: JSON.stringify({ email: S.cred.email, auth: S.cred.auth, id }) });
+  if (!r.headers.get("x-seged-blob")) {            // hibaüzenet jött a fájl helyett
+    const j = await r.json().catch(() => null);
+    throw new Error((j && j.msg) || "Letöltési hiba");
+  }
+  const b = await r.blob();
+  await DB.set("blob:" + id, b);
+  return b;
+}
+async function blobUrl(id) {
+  if (S.imgUrls[id]) return S.imgUrls[id];
+  const b = await getBlob(id);
+  S.imgUrls[id] = URL.createObjectURL(b);
+  return S.imgUrls[id];
+}
+async function makeAuth(email, password) {
+  const salt = new TextEncoder().encode("seged-fiok:" + email.trim().toLowerCase());
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 200000 }, key, 256);
+  return [...new Uint8Array(bits)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+// ------------------------------------------------------------------ felület-segédek
+function toast(t, ms = 2600) {
+  const el = $("#toast");
+  el.textContent = t; el.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.hidden = true; }, ms);
+}
+function setTitle(t, back) {
+  $("#title").textContent = t;
+  $("#back").hidden = !back;
+  $("#back").onclick = back || null;
+}
+function sheet(html, onMount) {
+  const sh = $("#sheet");
+  $(".sheet-box", sh).innerHTML = html;
+  sh.hidden = false;
+  $(".sheet-bg", sh).onclick = closeSheet;
+  if (onMount) onMount($(".sheet-box", sh));
+  pushBack();
+}
+// a böngésző / telefon „vissza” gombja a felugró lapot zárja: egy előzmény-bejegyzést tartunk fenn erre
+let backArmed = false;
+function pushBack() {
+  if (NATIVE || backArmed) return;
+  history.pushState({ sheet: 1 }, "");
+  backArmed = true;
+}
+function closeSheet() {
+  const sh = $("#sheet");
+  if (sh.hidden) return;
+  sh.hidden = true;
+  $(".sheet-box", sh).innerHTML = "";
+}
+window.addEventListener("popstate", () => {
+  backArmed = false;
+  if ($(".viewer")) $(".viewer").remove();
+  else if (!$("#sheet").hidden) closeSheet();
+});
+function numIn(v) {
+  const x = Q.num(v, NaN);
+  return Number.isFinite(x) ? x : null;
+}
+function pickPhoto(camera) {
+  return new Promise((res) => {
+    const inp = camera ? $("#cam") : $("#gal");
+    inp.value = "";
+    inp.onchange = () => res([...inp.files]);
+    inp.click();
+  });
+}
+async function shrinkPhoto(file, max = 1600) {
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); } catch (e) { bmp = await createImageBitmap(file); }
+  const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return new Promise((res) => c.toBlob(res, "image/jpeg", 0.8));
+}
+function blobToB64(blob) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(",")[1]);
+    r.onerror = () => rej(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+async function shareFile(blob, name, text) {
+  if (NATIVE) {
+    try {
+      const w = await NP.Filesystem.writeFile({ path: name, data: await blobToB64(blob), directory: "CACHE" });
+      await NP.Share.share({ title: name, text: text || "", files: [w.uri], dialogTitle: "Küldés" });
+    } catch (e) {
+      if (!/cancel/i.test(String(e && e.message))) toast("A megosztás nem sikerült: " + (e && e.message ? e.message : e));
+    }
+    return;
+  }
+  const file = new File([blob], name, { type: blob.type });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name, text: text || "" }); return; } catch (e) { if (e.name === "AbortError") return; }
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(a.href); }, 4000);
+  toast("A fájl letöltve: " + name);
+}
+async function shareText(text, title) {
+  if (NATIVE) {
+    try { await NP.Share.share({ title, text, dialogTitle: "Küldés" }); } catch (e) { /* mégse */ }
+    return;
+  }
+  if (navigator.share) { try { await navigator.share({ title, text }); return; } catch (e) { if (e.name === "AbortError") return; } }
+  try { await navigator.clipboard.writeText(text); toast("Vágólapra másolva."); } catch (e) { toast("A megosztás nem sikerült."); }
+}
+
+// ------------------------------------------------------------------ szinkron
+function syncBadge() {
+  const b = $("#sync");
+  b.classList.toggle("off", !S.online);
+  b.classList.toggle("busy", S.syncing);
+  const n = S.dirty.size;
+  $("#synctxt").textContent = !S.online ? (n ? `${n} vár` : "nincs net") : S.syncing ? "szinkron…" : n ? `${n} vár` : "kész";
+}
+async function saveLocal() {
+  if (!S.proj) return;
+  await DB.set("items:" + S.proj.id, S.items);
+  await DB.set("dirty:" + S.proj.id, [...S.dirty]);
+}
+async function syncNow(quiet) {
+  if (!S.proj || S.syncing) return;
+  S.online = navigator.onLine;
+  if (!S.online) { syncBadge(); return; }
+  S.syncing = true; syncBadge();
+  const pid = S.proj.id;
+  let changed = false;
+  try {
+    for (const id of [...S.dirty]) {
+      const it = S.items[id];
+      if (!it) { S.dirty.delete(id); continue; }
+      const photos = [];
+      for (const ph of it.photos || []) {
+        if (ph.startsWith("L")) {
+          const b = await DB.get("blob:" + ph);
+          if (!b) continue;
+          const sid = await putBlob(b, "photo", pid);
+          await DB.set("blob:" + sid, b);
+          photos.push(sid);
+        } else photos.push(ph);
+      }
+      it.photos = photos;
+      const r = await api("item_save", { project: pid, item: it });
+      if (S.proj && S.proj.id === pid) {
+        S.items[id] = Object.assign(r.item, { photos: r.item.photos });
+        S.dirty.delete(id);
+      }
+      changed = true;
+    }
+    const since = LS.get("since:" + pid, 0);
+    const r = await api("items", { project: pid, since });
+    for (const it of r.items) {
+      if (S.dirty.has(it.id)) continue;
+      const old = S.items[it.id];
+      if (!old || (it.updated || 0) >= (old.updated || 0)) { S.items[it.id] = it; changed = true; }
+    }
+    LS.set("since:" + pid, r.now || since);
+    if (S.snap && r.updated && r.updated > (S.proj.updated || 0)) toast("A gépről frissebb változat érkezett – a Projektek listából nyisd meg újra.", 5000);
+    S.lastSync = Date.now();
+  } catch (e) {
+    if (!quiet) toast("Szinkron: " + e.message);
+    if (e.code === "auth") return logout();
+  } finally {
+    S.syncing = false;
+    await saveLocal();
+    syncBadge();
+  }
+  if (changed) rerender();
+}
+setInterval(() => { if (S.proj && document.visibilityState === "visible") syncNow(true); }, 45000);
+window.addEventListener("online", () => { S.online = true; syncNow(true); });
+window.addEventListener("offline", () => { S.online = false; syncBadge(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncNow(true); });
+$("#sync").onclick = () => syncNow(false);
+
+async function saveItem(it) {
+  it.updated = Date.now();
+  S.items[it.id] = it;
+  S.dirty.add(it.id);
+  await saveLocal();
+  syncBadge();
+  rerender();
+  syncNow(true);
+}
+
+// ------------------------------------------------------------------ helyiségek (a pillanatképből + a helyszíni mérésekből)
+function measOverrides() {
+  // helyiségnév -> {mező: {v, it}} (a legutóbbi mérés számít)
+  const o = {};
+  for (const it of Object.values(S.items)) {
+    if (it.deleted || it.kind !== "meres" || !it.room) continue;
+    const f = (it.data || {}).field, v = (it.data || {}).value;
+    if (!["h", "floor", "per", "wall"].includes(f) || !Number.isFinite(v)) continue;
+    const r = (o[it.room] = o[it.room] || {});
+    if (!r[f] || (r[f].it.updated || 0) < (it.updated || 0)) r[f] = { v, it };
+  }
+  return o;
+}
+function allRooms() {
+  // [{label, page, pageTitle, poly, floor, per, h, wall, ...metrics, ovr: {mező: true}}]
+  const out = [], seen = new Set(), ov = measOverrides();
+  (S.snap ? S.snap.pages : []).forEach((p, pi) => {
+    for (const r of p.rooms) {
+      let label = r.label || r.name || "Helyiség";
+      if (seen.has(label)) { let k = 2; while (seen.has(`${label} (${k})`)) k++; label = `${label} (${k})`; }
+      seen.add(label);
+      out.push(Object.assign({}, r, { label, page: pi, pageTitle: p.title }));
+    }
+  });
+  for (const name of Object.keys(ov)) if (!seen.has(name)) { seen.add(name); out.push({ label: name, page: -1, poly: [], extra: true }); }
+  for (const r of out) {
+    const o = ov[r.label] || {};
+    r.ovr = {};
+    for (const f of ["h", "floor", "per", "wall"]) if (o[f]) { r[f] = o[f].v; r.ovr[f] = true; }
+    if ((r.ovr.h || r.ovr.per) && !r.ovr.wall) {
+      r.wall = Math.max(0, (Number(r.per) || 0) * (Number(r.h) || 2.7) - (Number(r.open_area) || 0));
+      r.ovr.wallcalc = true;
+    }
+  }
+  return out;
+}
+function roomAt(page, x, y) {
+  const p = S.snap.pages[page];
+  if (!p) return null;
+  for (const r of p.rooms) {
+    const P = r.poly || [];
+    if (P.length < 3) continue;
+    let ins = false;
+    for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+      const xi = P[i][0], yi = P[i][1], xj = P[j][0], yj = P[j][1];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi) ins = !ins;
+    }
+    if (ins) return r.label || r.name;
+  }
+  return null;
+}
+function centroid(P) {
+  let x = 0, y = 0;
+  for (const p of P) { x += p[0]; y += p[1]; }
+  return [x / P.length, y / P.length];
+}
+
+// ------------------------------------------------------------------ nézetek
+function rerender() {
+  if (!S.proj) return;
+  if (S.tab === "plan") return renderPlanOverlay();
+  if (!$("#sheet").hidden) return;           // szerkesztés közben ne ugorjon el a lap
+  renderTab();
+}
+function showTabs(on) {
+  $("#tabs").hidden = !on;
+  document.body.classList.toggle("withtabs", on);
+}
+$$("#tabs button").forEach((b) => (b.onclick = () => { S.tab = b.dataset.tab; renderTab(); }));
+
+function renderLogin(msg) {
+  showTabs(false);
+  setTitle("Irodai Segédmunkás");
+  $("#main").innerHTML = `<div class="login">
+    <img src="icon-192.png" alt="">
+    <h2 style="text-align:center">Helyszíni munka</h2>
+    <p class="mute" style="text-align:center">Lépj be ugyanazzal a fiókkal, mint a gépi programban.</p>
+    <label class="f">E-mail cím</label><input id="em" type="email" autocomplete="username" value="${esc(LS.get("lastEmail", ""))}">
+    <label class="f">Jelszó</label><input id="pw" type="password" autocomplete="current-password">
+    <p id="err" style="color:var(--hiba);min-height:1.4em">${esc(msg || "")}</p>
+    <button id="go" class="btn pri wide">Belépés</button>
+    <p class="mute" style="margin-top:22px">Nincs még fiókod? A gépi programban: Súgó fül &gt; Fiók és gép.</p></div>`;
+  $("#go").onclick = async () => {
+    const email = $("#em").value.trim().toLowerCase(), pw = $("#pw").value;
+    if (!email || !pw) return ($("#err").textContent = "Add meg az e-mail címet és a jelszót.");
+    $("#go").disabled = true; $("#go").textContent = "Belépés…";
+    try {
+      const auth = await makeAuth(email, pw);
+      S.cred = { email, auth };
+      await api("login", {});
+      LS.set("cred", S.cred); LS.set("lastEmail", email);
+      renderProjects();
+    } catch (e) {
+      S.cred = null;
+      $("#err").textContent = e.message || "A belépés nem sikerült.";
+      $("#go").disabled = false; $("#go").textContent = "Belépés";
+    }
+  };
+  $("#pw").onkeydown = (e) => { if (e.key === "Enter") $("#go").click(); };
+}
+function logout() {
+  S.cred = null; S.proj = null; S.snap = null;
+  LS.set("cred", null);
+  renderLogin("Jelentkezz be újra.");
+}
+
+async function renderProjects() {
+  S.proj = null; S.snap = null; S.items = {}; S.dirty = new Set();
+  showTabs(false);
+  setTitle("Projektjeim");
+  syncBadge();
+  const cached = LS.get("projects", []);
+  const draw = (list, note) => {
+    $("#main").innerHTML = `<div class="pad">
+      ${note ? `<p class="mute">${esc(note)}</p>` : ""}
+      <div class="list">${list.length ? list.map((p) => `<div class="it" data-id="${esc(p.id)}">
+          <span class="badge" style="background:#1f3a5f">▦</span>
+          <div class="main"><div class="t1">${esc(p.name)}</div>
+          <div class="t2">${p.pages} lap · ${p.rooms} helyiség · ${p.open_n ? `<b style="color:var(--hiba)">${p.open_n} nyitott hiba/feladat</b>` : "nincs nyitott hiba"}<br>gépről küldve: ${fmtDate(p.updated)}</div></div>
+        </div>`).join("") : `<div class="empty">Még nincs projekt a telefonon.<br><br>A gépi programban nyisd meg a munkát, majd:<br><b>Fájl fül › Telefon (helyszín) › Küldés a telefonra</b></div>`}</div>
+      <div class="card mute" style="margin-top:24px">Belépve: ${esc(S.cred.email)} · mobil ${VERSION}<br><br>
+        <button id="lo" class="btn">Kilépés</button>
+        <button id="rf" class="btn">Frissítés</button></div></div>`;
+    $$(".it[data-id]").forEach((el) => (el.onclick = () => openProject(list.find((p) => p.id === el.dataset.id))));
+    $("#lo").onclick = () => { if (confirm("Kilépsz a fiókból ezen a telefonon?")) logout(); };
+    $("#rf").onclick = () => renderProjects();
+  };
+  draw(cached, navigator.onLine ? "Frissítés…" : "Nincs internet – a telefonra már letöltött projektek láthatók.");
+  if (!navigator.onLine) return;
+  try {
+    const j = await api("projects", {});
+    LS.set("projects", j.projects);
+    draw(j.projects, "");
+  } catch (e) {
+    if (e.code === "auth") return logout();
+    draw(cached, "A lista nem frissült: " + e.message);
+  }
+}
+
+async function openProject(p) {
+  S.proj = Object.assign({}, p);
+  S.items = (await DB.get("items:" + p.id)) || {};
+  S.dirty = new Set((await DB.get("dirty:" + p.id)) || []);
+  S.page = LS.get("page:" + p.id, 0);
+  S.tab = "plan";
+  setTitle(p.name, () => renderProjects());
+  $("#main").innerHTML = `<div class="empty">A projekt betöltése…</div>`;
+  let meta = LS.get("meta:" + p.id, null);
+  try {
+    if (navigator.onLine) {
+      const j = await api("project_get", { id: p.id });
+      meta = j.project;
+      LS.set("meta:" + p.id, meta);
+    }
+    if (!meta) throw new Error("A projekt még nincs letöltve, és nincs internet.");
+    S.proj.updated = meta.updated;
+    const sb = await getBlob(meta.snap);
+    S.snap = JSON.parse(await sb.text());
+    S.snap.pages.forEach((pg) => { if (pg.img) getBlob(pg.img).catch(() => {}); });   // előtöltés internet nélküli munkához
+  } catch (e) {
+    $("#main").innerHTML = `<div class="empty">${esc(e.message)}<br><br><button class="btn" onclick="renderProjects()">Vissza</button></div>`;
+    return;
+  }
+  if (S.page >= S.snap.pages.length) S.page = 0;
+  S.quote = (await DB.get("quote:" + p.id)) || null;
+  showTabs(true);
+  renderTab();
+  syncNow(true);
+}
+
+function renderTab() {
+  $$("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === S.tab));
+  ({ plan: renderPlan, rooms: renderRooms, items: renderItems, quote: renderQuote, mats: renderMats })[S.tab]();
+}
+
+// ------------------------------------------------------------------ alaprajz (nagyítás, mozgatás, pontok)
+const V = { s: 1, x: 0, y: 0, w: 0, h: 0 };
+async function renderPlan() {
+  const pages = S.snap.pages;
+  if (!pages.length) { $("#main").innerHTML = `<div class="empty">Ebben a projektben nincs alaprajz.</div>`; return; }
+  const pg = pages[S.page];
+  $("#main").innerHTML = `<div class="plan" id="plan">
+    <div class="plan-bar">${pages.length > 1 ? `<select id="pgsel">${pages.map((p, i) => `<option value="${i}" ${i === S.page ? "selected" : ""}>${esc(p.title)}</option>`).join("")}</select>` : `<div></div>`}
+      <button class="btn" id="fit">Teljes</button></div>
+    <div class="stage" id="stage"><img id="pimg" alt=""><svg id="psvg"></svg></div>
+    <div class="plan-hint" id="hint">Koppints az alaprajzra: hiba, feladat, fotó, mérés</div></div>`;
+  if ($("#pgsel")) $("#pgsel").onchange = (e) => { S.page = +e.target.value; LS.set("page:" + S.proj.id, S.page); renderPlan(); };
+  $("#fit").onclick = fitPlan;
+  setTimeout(() => { const h = $("#hint"); if (h) h.style.display = "none"; }, 6000);
+  const img = $("#pimg");
+  try { img.src = await blobUrl(pg.img); } catch (e) { $("#plan").innerHTML = `<div class="empty">Az alaprajzkép nem tölthető le: ${esc(e.message)}</div>`; return; }
+  await img.decode().catch(() => {});
+  V.w = pg.w; V.h = pg.h;
+  img.width = pg.w; img.height = pg.h;
+  const svg = $("#psvg");
+  svg.setAttribute("width", pg.w); svg.setAttribute("height", pg.h); svg.setAttribute("viewBox", `0 0 ${pg.w} ${pg.h}`);
+  const saved = LS.get("view:" + S.proj.id + ":" + S.page, null);
+  if (saved) Object.assign(V, saved); else fitPlan(true);
+  applyView();
+  renderPlanOverlay();
+  planGestures($("#plan"));
+}
+function fitPlan(noApply) {
+  const el = $("#plan");
+  const W = el.clientWidth, H = el.clientHeight - 50;
+  V.s = Math.min(W / V.w, H / V.h);
+  V.x = (W - V.w * V.s) / 2; V.y = 50 + (H - V.h * V.s) / 2;
+  if (noApply !== true) { applyView(); renderPlanOverlay(); }
+}
+function applyView() {
+  const st = $("#stage");
+  if (st) st.style.transform = `translate(${V.x}px, ${V.y}px) scale(${V.s})`;
+}
+function saveView() { LS.set("view:" + S.proj.id + ":" + S.page, { s: V.s, x: V.x, y: V.y }); }
+function renderPlanOverlay() {
+  const svg = $("#psvg");
+  if (!svg || !S.snap) return;
+  const pg = S.snap.pages[S.page], k = 1 / V.s, W = pg.w, H = pg.h;
+  let h = "";
+  for (const r of pg.rooms) {
+    if (!r.poly || r.poly.length < 3) continue;
+    h += `<polygon points="${r.poly.map((p) => `${p[0] * W},${p[1] * H}`).join(" ")}" fill="rgba(26,115,232,.07)" stroke="rgba(26,115,232,.55)" stroke-width="${1.5 * k}"/>`;
+  }
+  if (V.s * Math.max(W, H) > 900) {
+    for (const r of pg.rooms) {
+      if (!r.poly || r.poly.length < 3) continue;
+      const [cx, cy] = centroid(r.poly);
+      h += `<text x="${cx * W}" y="${cy * H}" font-size="${12 * k}" text-anchor="middle" fill="#1a3d7c" font-weight="600" paint-order="stroke" stroke="#fff" stroke-width="${3 * k}">${esc(r.code || r.label)}</text>`;
+    }
+  }
+  const its = Object.values(S.items).filter((it) => !it.deleted && it.pid === pg.pid && it.x !== null && it.x !== undefined);
+  its.sort((a, b) => (a.created || 0) - (b.created || 0));
+  const col = { hiba: "#d93025", feladat: "#1a73e8", foto: "#188038", meres: "#9334e6", jegyzet: "#e37400", ajanlat: "#5f6368" };
+  for (const it of its) {
+    const x = it.x * W, y = it.y * H, done = it.status === "kesz", r = 13 * k;
+    h += `<g data-id="${esc(it.id)}"><circle cx="${x}" cy="${y}" r="${r}" fill="${done ? "#9aa0a6" : col[it.kind] || "#555"}" stroke="#fff" stroke-width="${2.5 * k}"/>
+      <text x="${x}" y="${y + 4.5 * k}" font-size="${13 * k}" text-anchor="middle" fill="#fff" font-weight="700">${done ? "✓" : (KIND[it.kind] || {}).l || "?"}</text></g>`;
+  }
+  svg.innerHTML = h;
+}
+function planGestures(el) {
+  const pts = new Map();
+  let start = null, moved = false, lastTap = 0;
+  const toImg = (cx, cy) => { const b = el.getBoundingClientRect(); return [(cx - b.left - V.x) / V.s, (cy - b.top - V.y) / V.s]; };
+  const clampS = (s) => Math.max(0.05, Math.min(8, s));
+  el.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".plan-bar")) return;
+    el.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 1) { start = { x: e.clientX, y: e.clientY, t: Date.now(), vx: V.x, vy: V.y }; moved = false; }
+    else if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      start = { pinch: true, d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, s: V.s, vx: V.x, vy: V.y };
+      moved = true;
+    }
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (!pts.has(e.pointerId) || !start) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const b = el.getBoundingClientRect();
+    if (start.pinch && pts.size >= 2) {
+      const [p, q] = [...pts.values()];
+      const d = Math.hypot(p.x - q.x, p.y - q.y), mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
+      const s = clampS(start.s * d / start.d);
+      const ix = (start.mx - b.left - start.vx) / start.s, iy = (start.my - b.top - start.vy) / start.s;
+      V.s = s; V.x = mx - b.left - ix * s; V.y = my - b.top - iy * s;
+      applyView();
+    } else if (!start.pinch) {
+      const dx = e.clientX - start.x, dy = e.clientY - start.y;
+      if (Math.hypot(dx, dy) > 8) moved = true;
+      if (moved) { V.x = start.vx + dx; V.y = start.vy + dy; applyView(); }
+    }
+  });
+  const end = (e) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.delete(e.pointerId);
+    if (start && start.pinch) { renderPlanOverlay(); saveView(); if (pts.size === 0) start = null; else start = null; return; }
+    if (pts.size === 0 && start) {
+      if (!moved && Date.now() - start.t < 500) {
+        const now = Date.now();
+        if (now - lastTap < 300) {               // dupla koppintás: nagyítás
+          const b = el.getBoundingClientRect(), [ix, iy] = toImg(e.clientX, e.clientY), s = clampS(V.s * 2);
+          V.s = s; V.x = e.clientX - b.left - ix * s; V.y = e.clientY - b.top - iy * s;
+          applyView(); renderPlanOverlay(); saveView(); lastTap = 0; clearTimeout(planGestures._t);
+        } else {
+          lastTap = now;
+          const cx = e.clientX, cy = e.clientY;
+          planGestures._t = setTimeout(() => planTap(cx, cy, toImg), 280);
+        }
+      } else if (moved) saveView();
+      start = null;
+    }
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+  el.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const b = el.getBoundingClientRect(), [ix, iy] = toImg(e.clientX, e.clientY), s = clampS(V.s * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+    V.s = s; V.x = e.clientX - b.left - ix * s; V.y = e.clientY - b.top - iy * s;
+    applyView(); renderPlanOverlay(); saveView();
+  }, { passive: false });
+}
+function planTap(cx, cy, toImg) {
+  const pg = S.snap.pages[S.page];
+  const [ix, iy] = toImg(cx, cy);
+  // meglévő pont?
+  let best = null, bd = 24 / V.s;
+  for (const it of Object.values(S.items)) {
+    if (it.deleted || it.pid !== pg.pid || it.x === null || it.x === undefined) continue;
+    const d = Math.hypot(it.x * pg.w - ix, it.y * pg.h - iy);
+    if (d < bd) { bd = d; best = it; }
+  }
+  if (best) return editItem(best);
+  if (ix < 0 || iy < 0 || ix > pg.w || iy > pg.h) return;
+  const fx = ix / pg.w, fy = iy / pg.h, room = roomAt(S.page, fx, fy);
+  addMenu({ pid: pg.pid, x: Math.round(fx * 1e5) / 1e5, y: Math.round(fy * 1e5) / 1e5, room: room || "" });
+}
+function addMenu(at) {
+  sheet(`<h3>Új bejegyzés${at.room ? ` – ${esc(at.room)}` : ""}</h3>
+    <div class="kinds">${["hiba", "feladat", "foto", "meres", "jegyzet"].map((k) => `<button data-k="${k}"><span class="badge k-${k}">${KIND[k].l}</span>${KIND[k].t}</button>`).join("")}
+    <button data-k="x"><span class="badge" style="background:#9aa0a6">×</span>Mégse</button></div>`, (box) => {
+    $$("[data-k]", box).forEach((b) => (b.onclick = async () => {
+      const k = b.dataset.k;
+      if (k === "x") return closeSheet();
+      const it = { id: uid(), kind: k, pid: at.pid || "", x: at.x ?? null, y: at.y ?? null, room: at.room || "", text: "",
+                   status: "nyitott", data: {}, photos: [], created: Date.now(), updated: Date.now(), deleted: 0, by: "mobil" };
+      if (k === "meres") it.data = { field: at.field || "h", value: null };
+      closeSheet();
+      if (k === "foto") {
+        const files = await pickPhoto(true);
+        for (const f of files) it.photos.push(await storeLocalPhoto(f));
+      }
+      editItem(it, true);
+    }));
+  });
+}
+async function storeLocalPhoto(file) {
+  const b = await shrinkPhoto(file);
+  const id = "L" + uid().slice(1);
+  await DB.set("blob:" + id, b);
+  return id;
+}
+
+// ------------------------------------------------------------------ bejegyzés szerkesztése
+function roomOptions(sel) {
+  const names = allRooms().map((r) => r.label);
+  if (sel && !names.includes(sel)) names.unshift(sel);
+  return `<option value="">– nincs helyiséghez kötve –</option>${names.map((n) => `<option ${n === sel ? "selected" : ""}>${esc(n)}</option>`).join("")}<option value="__new">+ Új helyiség (név megadása)…</option>`;
+}
+function editItem(it0, isNew) {
+  const it = JSON.parse(JSON.stringify(it0));
+  const draw = (box) => {
+    const meas = it.kind === "meres";
+    box.innerHTML = `<h3>${isNew ? "Új " + KIND[it.kind].t.toLowerCase() : KIND[it.kind].t}</h3>
+      ${it.kind !== "ajanlat" ? `<div class="seg" id="kseg">${["hiba", "feladat", "foto", "meres", "jegyzet"].map((k) => `<button data-k="${k}" class="${k === it.kind ? "on" : ""}">${KIND[k].t}</button>`).join("")}</div>` : ""}
+      <label class="f">Helyiség</label><select id="room">${roomOptions(it.room)}</select>
+      ${meas ? `<label class="f">Mit mértél?</label><select id="fld">${Object.entries(FIELDS).map(([k, v]) => `<option value="${k}" ${k === (it.data.field || "h") ? "selected" : ""}>${v[0]}${v[1] ? ` (${v[1]})` : ""}</option>`).join("")}</select>
+        <div id="lblrow" ${["len", "other"].includes(it.data.field) ? "" : "hidden"}><label class="f">Megnevezés (pl. északi fal)</label><input id="lbl" type="text" value="${esc(it.data.label || "")}"></div>
+        <label class="f">Érték</label><input id="val" inputmode="decimal" placeholder="pl. 2,65" value="${it.data.value === null || it.data.value === undefined ? "" : esc(Q.fmtNum(it.data.value, 3))}">
+        <p class="mute" id="mhint"></p>` : ""}
+      <label class="f">${meas ? "Megjegyzés" : "Leírás"}</label><textarea id="txt" placeholder="${esc(KIND[it.kind].d)}">${esc(it.text)}</textarea>
+      <label class="f">Fotók</label><div class="photos" id="phs"></div>
+      <div class="row" style="margin-top:8px"><button class="btn" id="cam1">📷 Fotó</button><button class="btn" id="gal1">Galéria</button></div>
+      ${it.kind === "hiba" || it.kind === "feladat" ? `<div class="row" style="margin-top:14px"><div class="row" style="flex:none;gap:10px" id="donebox"><span class="check ${it.status === "kesz" ? "on" : ""}" id="done">✓</span><span>Kész / javítva</span></div></div>` : ""}
+      ${it.x !== null && it.x !== undefined ? "" : `<p class="mute">Nincs az alaprajzon (helyiséghez vagy a projekthez tartozik).</p>`}
+      <div class="row" style="margin-top:16px">${isNew ? "" : `<button class="btn danger" id="del">Törlés</button>`}<button class="btn pri" id="ok">Mentés</button></div>
+      <p class="mute" style="margin-top:10px">${isNew ? "" : `Felvéve: ${fmtDate(it.created)} · ${it.by === "gep" ? "a gépen" : "telefonon"}`}</p>`;
+    $$("#kseg button", box).forEach((b) => (b.onclick = () => { grab(box); it.kind = b.dataset.k; if (it.kind === "meres" && !it.data.field) it.data = { field: "h", value: null }; draw(box); }));
+    $("#room", box).onchange = (e) => {
+      if (e.target.value === "__new") {
+        const n = prompt("Az új helyiség neve:");
+        it.room = (n || "").trim();
+        grab(box, true); draw(box);
+      }
+    };
+    if (meas) {
+      const hint = () => {
+        const f = $("#fld", box).value;
+        $("#lblrow", box).hidden = !["len", "other"].includes(f);
+        $("#mhint", box).textContent = ["h", "floor", "per", "wall"].includes(f)
+          ? "A helyiség ezen mérete ezzel az értékkel számol az ajánlatban és az anyaglistában." : "Csak feljegyzés (nem módosítja a számítást).";
+      };
+      $("#fld", box).onchange = hint; hint();
+    }
+    drawPhotos(box);
+    $("#cam1", box).onclick = async () => { grab(box); for (const f of await pickPhoto(true)) it.photos.push(await storeLocalPhoto(f)); drawPhotos(box); };
+    $("#gal1", box).onclick = async () => { grab(box); for (const f of await pickPhoto(false)) it.photos.push(await storeLocalPhoto(f)); drawPhotos(box); };
+    if ($("#donebox", box)) $("#donebox", box).onclick = () => { it.status = it.status === "kesz" ? "nyitott" : "kesz"; $("#done", box).classList.toggle("on", it.status === "kesz"); };
+    if ($("#del", box)) $("#del", box).onclick = async () => {
+      if (!confirm("Törlöd ezt a bejegyzést (a gépről is)?")) return;
+      it.deleted = 1; closeSheet(); await saveItem(it); toast("Törölve.");
+    };
+    $("#ok", box).onclick = async () => {
+      grab(box);
+      if (it.kind === "meres" && !Number.isFinite(it.data.value)) return toast("Add meg a mért értéket (pl. 2,65).");
+      if (!it.text && !it.photos.length && it.kind !== "meres") return toast("Írj leírást vagy készíts fotót.");
+      closeSheet();
+      await saveItem(it);
+      toast(isNew ? "Elmentve." : "Módosítva.");
+    };
+  };
+  const grab = (box, keepRoom) => {
+    if (!keepRoom && $("#room", box) && $("#room", box).value !== "__new") it.room = $("#room", box).value;
+    if ($("#txt", box)) it.text = $("#txt", box).value.trim();
+    if ($("#fld", box)) {
+      it.data.field = $("#fld", box).value;
+      it.data.value = numIn($("#val", box).value);
+      it.data.label = ["len", "other"].includes(it.data.field) ? $("#lbl", box).value.trim() : "";
+    }
+  };
+  const drawPhotos = async (box) => {
+    const el = $("#phs", box);
+    if (!el) return;
+    el.innerHTML = it.photos.map((p, i) => `<div class="ph" data-i="${i}"><img alt=""><button data-x="${i}">×</button></div>`).join("") || `<span class="mute">Nincs fotó.</span>`;
+    for (const d of $$(".ph", el)) {
+      const id = it.photos[+d.dataset.i];
+      blobUrl(id).then((u) => { $("img", d).src = u; }).catch(() => {});
+      $("img", d).onclick = () => viewPhoto(id);
+    }
+    $$("[data-x]", el).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); it.photos.splice(+b.dataset.x, 1); drawPhotos(box); }));
+  };
+  sheet("", draw);
+}
+async function viewPhoto(id) {
+  const v = document.createElement("div");
+  v.className = "viewer";
+  v.innerHTML = `<img alt="">`;
+  v.onclick = () => v.remove();
+  document.body.appendChild(v);
+  pushBack();
+  $("img", v).src = await blobUrl(id);
+}
+
+// ------------------------------------------------------------------ helyiségek
+function renderRooms() {
+  const rooms = allRooms();
+  const cnt = {};
+  for (const it of Object.values(S.items)) if (!it.deleted && it.room) cnt[it.room] = (cnt[it.room] || 0) + 1;
+  $("#main").innerHTML = `<div class="pad"><h2>Helyiségek (${rooms.length})</h2>
+    <p class="mute">A lila értéket a helyszínen mérted – az ajánlat és az anyaglista már azzal számol.</p>
+    <div class="list">${rooms.map((r, i) => `<div class="it" data-i="${i}"><div class="main">
+      <div class="t1">${esc(r.label)}${cnt[r.label] ? ` <span class="mute">· ${cnt[r.label]} bejegyzés</span>` : ""}</div>
+      <div class="t2">${mv(r, "floor", "m²")} · kerület ${mv(r, "per", "m")} · belm. ${mv(r, "h", "m")}${r.page >= 0 && S.snap.pages.length > 1 ? ` · ${esc(r.pageTitle)}` : ""}${r.extra ? " · helyszínen felvett" : ""}</div>
+      </div><span class="mute">›</span></div>`).join("") || `<div class="empty">Nincs helyiség. A gépen keress helyiségeket (Helyiségek fül), vagy mérj területet, és küldd újra.</div>`}</div>
+    <button class="btn wide" id="newroom">+ Új helyiség felvétele méréssel</button></div>`;
+  $$(".it[data-i]").forEach((el) => (el.onclick = () => roomSheet(rooms[+el.dataset.i])));
+  $("#newroom").onclick = () => {
+    const n = (prompt("Az új helyiség neve (pl. Kamra):") || "").trim();
+    if (n) addMenuMeasure({ room: n, field: "floor" });
+  };
+}
+function mv(r, f, u) {
+  const v = r[f];
+  const s = v === null || v === undefined || v === "" ? "–" : `${Q.fmtNum(Number(v))} ${u}`;
+  return r.ovr && (r.ovr[f] || (f === "wall" && r.ovr.wallcalc)) ? `<span class="ovr">${s}</span>` : s;
+}
+function addMenuMeasure(at) {
+  const it = { id: uid(), kind: "meres", pid: "", x: null, y: null, room: at.room || "", text: "", status: "nyitott",
+               data: { field: at.field || "h", value: null }, photos: [], created: Date.now(), updated: Date.now(), deleted: 0, by: "mobil" };
+  editItem(it, true);
+}
+function roomSheet(r) {
+  const its = Object.values(S.items).filter((it) => !it.deleted && it.room === r.label).sort((a, b) => b.created - a.created);
+  sheet(`<h3>${esc(r.label)}</h3>
+    <div class="card metric">
+      <span>Padlóterület</span><b>${mv(r, "floor", "m²")}</b><span>Kerület</span><b>${mv(r, "per", "m")}</b>
+      <span>Belmagasság</span><b>${mv(r, "h", "m")}</b><span>Nettó falfelület</span><b>${mv(r, "wall", "m²")}</b>
+      <span>Ajtók / ablakok</span><b>${r.doors ?? "–"} / ${r.windows ?? "–"}</b>${r.stated ? `<span>Terv szerint</span><b>${fnum(r.stated)} m²</b>` : ""}
+    </div>
+    <h3>Mérés rögzítése</h3>
+    <div class="row"><button class="btn" data-f="h">Belmagasság</button><button class="btn" data-f="floor">Terület</button></div>
+    <div class="row" style="margin-top:8px"><button class="btn" data-f="per">Kerület</button><button class="btn" data-f="len">Falhossz</button></div>
+    <h3 style="margin-top:16px">Bejegyzések</h3>
+    <div class="row"><button class="btn" id="rh">+ Hiba</button><button class="btn" id="rf">📷 Fotó</button><button class="btn" id="rt">+ Feladat</button></div>
+    <div class="list" style="margin-top:10px">${its.map(itemCard).join("") || `<p class="mute">Még nincs bejegyzés.</p>`}</div>
+    ${r.page >= 0 ? `<button class="btn wide" id="show">Megmutatás az alaprajzon</button>` : ""}`, (box) => {
+    const at = () => {
+      if (r.page < 0 || !r.poly || r.poly.length < 3) return { pid: r.page >= 0 ? S.snap.pages[r.page].pid : "", x: null, y: null, room: r.label };
+      const [cx, cy] = centroid(r.poly);
+      return { pid: S.snap.pages[r.page].pid, x: Math.round(cx * 1e5) / 1e5, y: Math.round(cy * 1e5) / 1e5, room: r.label };
+    };
+    $$("[data-f]", box).forEach((b) => (b.onclick = () => { closeSheet(); addMenuMeasure({ room: r.label, field: b.dataset.f }); }));
+    const quick = async (k) => {
+      const a = at();
+      const it = { id: uid(), kind: k, pid: a.pid, x: a.x, y: a.y, room: r.label, text: "", status: "nyitott", data: {}, photos: [],
+                   created: Date.now(), updated: Date.now(), deleted: 0, by: "mobil" };
+      closeSheet();
+      if (k === "foto") for (const f of await pickPhoto(true)) it.photos.push(await storeLocalPhoto(f));
+      editItem(it, true);
+    };
+    $("#rh", box).onclick = () => quick("hiba");
+    $("#rf", box).onclick = () => quick("foto");
+    $("#rt", box).onclick = () => quick("feladat");
+    bindItemCards(box);
+    if ($("#show", box)) $("#show", box).onclick = () => {
+      closeSheet();
+      S.page = r.page; S.tab = "plan";
+      if (r.poly && r.poly.length >= 3) {
+        const pg = S.snap.pages[r.page], [cx, cy] = centroid(r.poly), el = $("#main");
+        V.s = Math.min(3, Math.max(0.3, 0.9 * el.clientWidth / (pg.w * 0.35)));
+        V.x = el.clientWidth / 2 - cx * pg.w * V.s; V.y = el.clientHeight / 2 - cy * pg.h * V.s;
+        LS.set("view:" + S.proj.id + ":" + S.page, { s: V.s, x: V.x, y: V.y });
+      }
+      renderTab();
+    };
+  });
+}
+
+// ------------------------------------------------------------------ hibalista
+function itemDesc(it) {
+  if (it.kind === "meres") {
+    const f = FIELDS[(it.data || {}).field] || FIELDS.other;
+    const lab = (it.data || {}).label || f[0];
+    return `${lab}: ${fnum((it.data || {}).value, 3)} ${f[1]}${it.text ? " – " + it.text : ""}`;
+  }
+  if (it.kind === "ajanlat") return `${(it.data || {}).title || "Árajánlat"} – ${Q.fmtFt((it.data || {}).gross || 0)}`;
+  return it.text || (it.photos && it.photos.length ? `${it.photos.length} fotó` : "");
+}
+function itemCard(it) {
+  const done = it.status === "kesz";
+  const canDone = it.kind === "hiba" || it.kind === "feladat";
+  return `<div class="it ${done ? "done" : ""}" data-item="${esc(it.id)}">
+    <span class="badge k-${it.kind}">${done ? "✓" : KIND[it.kind].l}</span>
+    <div class="main"><div class="t1">${esc(KIND[it.kind].t)}${it.room ? " · " + esc(it.room) : ""}</div>
+      <div class="t2">${esc(itemDesc(it))}</div><div class="t2">${fmtDate(it.created)}${it.by === "gep" ? " · a gépről" : ""}${S.dirty.has(it.id) ? " · ⟳ még nincs feltöltve" : ""}</div></div>
+    ${it.photos && it.photos.length ? `<img class="thumb" data-ph="${esc(it.photos[0])}" alt="">` : ""}
+    ${canDone ? `<span class="check ${done ? "on" : ""}" data-done="${esc(it.id)}">✓</span>` : ""}</div>`;
+}
+function bindItemCards(root) {
+  $$("[data-ph]", root).forEach((im) => blobUrl(im.dataset.ph).then((u) => { im.src = u; }).catch(() => {}));
+  $$("[data-done]", root).forEach((c) => (c.onclick = async (e) => {
+    e.stopPropagation();
+    const it = JSON.parse(JSON.stringify(S.items[c.dataset.done]));
+    it.status = it.status === "kesz" ? "nyitott" : "kesz";
+    await saveItem(it);
+    toast(it.status === "kesz" ? "Késznek jelölve." : "Újranyitva.");
+  }));
+  $$("[data-item]", root).forEach((el) => (el.onclick = () => {
+    const it = S.items[el.dataset.item];
+    if (!it) return;
+    closeSheet();
+    if (it.kind === "ajanlat") return openSavedQuote(it);
+    editItem(it);
+  }));
+}
+function renderItems() {
+  const F = { open: ["Nyitott", (it) => (it.kind === "hiba" || it.kind === "feladat") && it.status !== "kesz"],
+              all: ["Mind", () => true], hiba: ["Hibák", (it) => it.kind === "hiba"], feladat: ["Feladatok", (it) => it.kind === "feladat"],
+              foto: ["Fotók", (it) => it.photos && it.photos.length], meres: ["Mérések", (it) => it.kind === "meres"],
+              jegyzet: ["Megjegyzések", (it) => it.kind === "jegyzet"], kesz: ["Kész", (it) => it.status === "kesz"],
+              ajanlat: ["Ajánlatok", (it) => it.kind === "ajanlat"] };
+  const all = Object.values(S.items).filter((it) => !it.deleted);
+  const list = all.filter(F[S.filter][1]).sort((a, b) => (b.created || 0) - (a.created || 0));
+  const nOpen = all.filter(F.open[1]).length;
+  $("#main").innerHTML = `<div class="pad">
+    <h2>Hibalista <span class="mute">· ${nOpen} nyitott</span></h2>
+    <div class="chips">${Object.entries(F).map(([k, v]) => `<button class="chip ${k === S.filter ? "on" : ""}" data-f="${k}">${v[0]}</button>`).join("")}</div>
+    <div class="row" style="margin-bottom:12px"><button class="btn" id="newi">+ Új bejegyzés</button><button class="btn" id="pdfi">Hibalista PDF</button></div>
+    <div class="list">${list.map(itemCard).join("") || `<div class="empty">Nincs ilyen bejegyzés.<br>Az alaprajzon koppintva vehetsz fel hibát, feladatot, fotót.</div>`}</div></div>`;
+  $$(".chip").forEach((c) => (c.onclick = () => { S.filter = c.dataset.f; renderItems(); }));
+  $("#newi").onclick = () => addMenu({ pid: "", x: null, y: null, room: "" });
+  $("#pdfi").onclick = () => defectPdf();
+  bindItemCards($("#main"));
+}
+
+// ------------------------------------------------------------------ árajánlat
+function quoteRoomsState() {
+  // a helyiségek és a választott sablon (alapból a név szerinti javaslat)
+  const q = S.quote || {};
+  const sel = q.sel || {};
+  return allRooms().filter((r) => Number(r.floor) > 0 || r.extra).map((r) => ({
+    r, tpl: r.label in sel ? sel[r.label] : Q.suggestTemplate(r.label) }));
+}
+async function saveQuote() { await DB.set("quote:" + S.proj.id, S.quote); }
+function buildDoc() {
+  const q = S.quote;
+  const rows = quoteRoomsState().filter((x) => x.tpl);
+  const metric = (r) => ({ name: r.label, floor: r.floor, per: r.per, h: r.h, wall: r.ovr && (r.ovr.wall || r.ovr.wallcalc) ? r.wall : r.wall,
+                           doors: r.doors, windows: r.windows, open_area: r.open_area });
+  const doc = Q.newDoc(rows.map((x) => metric(x.r)), S.snap.name, S.snap.cfg);
+  const tpls = Object.fromEntries((S.snap.templates || []).map((t) => [t.name, t]));
+  for (const x of rows) { const t = tpls[x.tpl]; if (t) Q.apply(doc, S.snap.lib, t.items, [x.r.label]); }
+  Object.assign(doc.header, q.header || {});
+  doc.discount = Q.num(q.discount, 0, 0, 100);
+  for (const [id, v] of Object.entries(q.qty || {})) {      // kézzel átírt mennyiségek (helyiség + tétel szerint)
+    const [room, key] = id.split("\u0001");
+    const ln = doc.lines.find((l) => l.room === room && l.recipe.key === key);
+    if (ln) { ln.qty = v; ln.auto = false; }
+  }
+  const off = new Set(q.off || []);
+  doc.lines = doc.lines.filter((l) => !off.has(l.room + "\u0001" + l.recipe.key));
+  for (const ex of q.extra || []) {                        // kézzel hozzáadott tételek
+    const rec = S.snap.lib.find((r) => r.key === ex.key);
+    if (!rec) continue;
+    const ln = Q.addLine(doc, rec, ex.room === Q.GENERAL ? null : ex.room);
+    if (ex.qty !== undefined && ex.qty !== null) { ln.qty = ex.qty; ln.auto = false; }
+  }
+  return doc;
+}
+function renderQuote() {
+  if (!S.quote) S.quote = { sel: {}, header: { customer: "", cust_addr: "", cust_contact: "" }, discount: 0, qty: {}, off: [], extra: [] };
+  const q = S.quote;
+  const rs = quoteRoomsState();
+  const tplNames = (S.snap.templates || []).map((t) => t.name);
+  const doc = buildDoc();
+  const sm = Q.summary(doc);
+  let tbl = "";
+  for (const g of sm.groups) {
+    tbl += `<tr class="grp"><td colspan="2">${esc(g.name)}</td><td class="n">${Q.fmtFt(g.total)}</td></tr>`;
+    for (const r of sm.rows.filter((x) => x.group === g.name))
+      tbl += `<tr data-l="${esc(r.room + "\u0001" + r.key)}"><td>${esc(r.name)}<br><span class="mute">${Q.fmtFt(r.unit_price)} / ${esc(r.unit)}</span></td>
+        <td class="n"><u>${Q.fmtNum(r.qty)}</u> ${esc(r.unit)}${r.auto ? "" : " ✎"}</td><td class="n">${Q.fmtFt(r.total)}</td></tr>`;
+  }
+  $("#main").innerHTML = `<div class="pad">
+    <h2>Gyors árajánlat</h2>
+    ${S.snap.budget && S.snap.budget.lines && S.snap.budget.lines.length ? `<div class="card"><b>A gépen már van költségvetés</b> (${S.snap.budget.lines.length} tétel).<br><button class="btn" id="pcb" style="margin-top:8px">PDF a gépi költségvetésből</button></div>` : ""}
+    <div class="card"><h3>Megrendelő</h3>
+      <input id="cu" type="text" placeholder="Név" value="${esc(q.header.customer)}">
+      <input id="ca" type="text" placeholder="Cím" style="margin-top:8px" value="${esc(q.header.cust_addr)}">
+      <input id="cc" type="text" placeholder="Telefon / e-mail" style="margin-top:8px" value="${esc(q.header.cust_contact)}">
+      <label class="f">Kedvezmény (%)</label><input id="dc" inputmode="decimal" value="${esc(q.discount ? Q.fmtNum(q.discount) : "")}" placeholder="0"></div>
+    <div class="card"><h3>Helyiségek és sablonok</h3>
+      <p class="mute">A sablon a helyiség nevéből javasolt; átírható. A méretek a terv és a helyszíni mérések szerint.</p>
+      ${rs.map((x, i) => `<div style="margin-top:10px"><div><b>${esc(x.r.label)}</b> <span class="mute">${mv(x.r, "floor", "m²")}</span></div>
+        <select data-r="${i}"><option value="">– kimarad –</option>${tplNames.map((t) => `<option ${t === x.tpl ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></div>`).join("") || `<p class="mute">Nincs méretes helyiség.</p>`}
+    </div>
+    <div class="card"><h3>Tételek</h3><p class="mute">Koppints egy tételre a mennyiség átírásához vagy törléséhez.</p>
+      <table class="q">${tbl || `<tr><td class="mute">Nincs tétel.</td></tr>`}</table>
+      <button class="btn wide" id="addl" style="margin-top:10px">+ Tétel hozzáadása</button></div>
+    <div class="card">
+      <div class="tot"><span>Anyag</span><span>${Q.fmtFt(sm.mat)}</span></div><div class="tot"><span>Munkadíj</span><span>${Q.fmtFt(sm.lab)}</span></div>
+      ${sm.discount ? `<div class="tot"><span>Kedvezmény (${Q.fmtNum(doc.discount)}%)</span><span>−${Q.fmtFt(sm.discount)}</span></div>` : ""}
+      <div class="tot"><span>Nettó</span><span>${Q.fmtFt(sm.net)}</span></div><div class="tot"><span>ÁFA ${Q.fmtNum(doc.vat)}%</span><span>${Q.fmtFt(sm.vat)}</span></div>
+      <div class="tot big"><span>Bruttó</span><span>${Q.fmtFt(sm.gross)}</span></div></div>
+    <button class="btn acc wide" id="pdf">PDF készítése és küldése</button>
+    <button class="btn wide" id="save" style="margin-top:8px">Mentés a gépnek (Helyszíni bejegyzések)</button>
+    <button class="btn wide" id="reset" style="margin-top:8px">Újrakezdés</button></div>`;
+  const hdr = () => {
+    q.header = { customer: $("#cu").value.trim(), cust_addr: $("#ca").value.trim(), cust_contact: $("#cc").value.trim() };
+    q.discount = Q.num($("#dc").value, 0, 0, 100);
+    saveQuote();
+  };
+  ["#cu", "#ca", "#cc"].forEach((s) => ($(s).onchange = hdr));
+  $("#dc").onchange = () => { hdr(); renderQuote(); };
+  $$("select[data-r]").forEach((s) => (s.onchange = () => { q.sel[rs[+s.dataset.r].r.label] = s.value || null; saveQuote(); renderQuote(); }));
+  $$("tr[data-l]").forEach((tr) => (tr.onclick = () => lineSheet(tr.dataset.l, doc)));
+  $("#addl").onclick = () => addLineSheet();
+  $("#pdf").onclick = async () => { hdr(); await quotePdf(buildDoc(), true); };
+  $("#save").onclick = async () => { hdr(); await saveQuoteItem(buildDoc()); toast("Elmentve – a gépen: Telefon › Helyszíni bejegyzések › Árajánlat átvétele."); };
+  $("#reset").onclick = () => { if (confirm("Elölről kezded az ajánlatot?")) { S.quote = null; saveQuote(); renderQuote(); } };
+  if ($("#pcb")) $("#pcb").onclick = () => { const d = JSON.parse(JSON.stringify(S.snap.budget)); hdr(); Object.assign(d.header, q.header); quotePdf(d, false); };
+}
+function lineSheet(id, doc) {
+  const [room, key] = id.split("\u0001");
+  const ln = doc.lines.find((l) => l.room === room && l.recipe.key === key);
+  if (!ln) return;
+  sheet(`<h3>${esc(ln.recipe.name)}</h3><p class="mute">${esc(room)}</p>
+    <label class="f">Mennyiség (${esc(ln.recipe.unit)})</label><input id="qv" inputmode="decimal" value="${esc(Q.fmtNum(ln.qty, 3))}">
+    <div class="row" style="margin-top:14px"><button class="btn danger" id="rm">Törlés</button><button class="btn" id="au">Méretből</button><button class="btn pri" id="ok">Mentés</button></div>`, (box) => {
+    const q = S.quote;
+    $("#ok", box).onclick = () => {
+      const v = numIn($("#qv", box).value);
+      if (v === null) return toast("Hibás szám.");
+      const ex = (q.extra || []).find((e) => e.room === room && e.key === key);
+      if (ex) ex.qty = v; else q.qty[id] = v;
+      saveQuote(); closeSheet(); renderQuote();
+    };
+    $("#au", box).onclick = () => {
+      delete q.qty[id];
+      const ex = (q.extra || []).find((e) => e.room === room && e.key === key);
+      if (ex) ex.qty = null;
+      saveQuote(); closeSheet(); renderQuote();
+    };
+    $("#rm", box).onclick = () => {
+      q.extra = (q.extra || []).filter((e) => !(e.room === room && e.key === key));
+      if (!q.off.includes(id)) q.off.push(id);
+      delete q.qty[id];
+      saveQuote(); closeSheet(); renderQuote();
+    };
+  });
+}
+function addLineSheet() {
+  const rooms = [Q.GENERAL, ...quoteRoomsState().map((x) => x.r.label)];
+  const lib = S.snap.lib;
+  sheet(`<h3>Tétel hozzáadása</h3>
+    <label class="f">Helyiség</label><select id="lr">${rooms.map((r) => `<option>${esc(r)}</option>`).join("")}</select>
+    <label class="f">Keresés</label><input id="ls" type="text" placeholder="pl. festés, csempe, gipszkarton">
+    <div class="list" id="ll" style="margin-top:10px"></div>`, (box) => {
+    const draw = () => {
+      const s = $("#ls", box).value.trim().toLowerCase();
+      const hits = lib.filter((r) => !s || (r.name + " " + r.trade).toLowerCase().includes(s)).slice(0, 60);
+      $("#ll", box).innerHTML = hits.map((r) => `<div class="it" data-k="${esc(r.key)}"><div class="main"><div class="t1">${esc(r.name)}</div>
+        <div class="t2">${esc(r.trade)} · ${esc(r.unit)}</div></div></div>`).join("");
+      $$("[data-k]", box).forEach((el) => (el.onclick = () => {
+        const q = S.quote;
+        const room = $("#lr", box).value;
+        q.extra = q.extra || [];
+        q.extra.push({ room, key: el.dataset.k, qty: null });
+        q.off = (q.off || []).filter((x) => x !== room + "\u0001" + el.dataset.k);
+        saveQuote(); closeSheet(); renderQuote(); toast("Hozzáadva.");
+      }));
+    };
+    $("#ls", box).oninput = draw;
+    draw();
+  });
+}
+async function saveQuoteItem(doc, pdfBlobId) {
+  const sm = Q.summary(doc);
+  const it = { id: (S.quote && S.quote.itemId) || uid(), kind: "ajanlat", pid: "", x: null, y: null, room: "",
+               text: doc.header.customer ? "Megrendelő: " + doc.header.customer : "", status: "nyitott",
+               data: { doc, title: `${doc.header.no || "Árajánlat"}${doc.header.customer ? " – " + doc.header.customer : ""}`, gross: sm.gross, net: sm.net,
+                       no: doc.header.no || "" },
+               photos: [], created: Date.now(), updated: Date.now(), deleted: 0, by: "mobil" };
+  if (S.items[it.id]) it.created = S.items[it.id].created;
+  if (S.quote) { S.quote.itemId = it.id; saveQuote(); }
+  await saveItem(it);
+  return it;
+}
+function openSavedQuote(it) {
+  const d = (it.data || {}).doc;
+  if (!d) return;
+  sheet(`<h3>${esc((it.data || {}).title || "Árajánlat")}</h3><p>Bruttó: <b>${Q.fmtFt((it.data || {}).gross || 0)}</b></p>
+    <p class="mute">${fmtDate(it.created)}</p>
+    <div class="row"><button class="btn danger" id="del">Törlés</button><button class="btn acc" id="pdf">PDF újra</button></div>`, (box) => {
+    $("#pdf", box).onclick = () => { closeSheet(); quotePdf(JSON.parse(JSON.stringify(d)), false); };
+    $("#del", box).onclick = async () => { if (confirm("Törlöd ezt az ajánlatot?")) { closeSheet(); await saveItem(Object.assign({}, it, { deleted: 1 })); } };
+  });
+}
+function offerNo() {
+  const d = new Date();
+  const n = LS.get("offerCounter", {});
+  const y = String(d.getFullYear());
+  n[y] = (n[y] || 0) + 1;
+  LS.set("offerCounter", { [y]: n[y] });
+  return `AJ-${y}-M${String(n[y]).padStart(3, "0")}`;
+}
+async function loadImg(src) {
+  const im = new Image();
+  im.src = src;
+  await im.decode();
+  return im;
+}
+async function companyHeader(doc, title, sub) {
+  const c = S.snap.company || {};
+  const top = doc.y;
+  let lx = doc.x0;
+  if (c.logo) {
+    try {
+      const im = await loadImg(c.logo);
+      const k = Math.min(260 / im.width, 130 / im.height);
+      doc.image(im, doc.x0, top, im.width * k, im.height * k);
+      lx = doc.x0;
+      doc.y = top;
+    } catch (e) { /* nincs logó */ }
+  }
+  doc.y = top;
+  const W = doc.W;
+  doc.text(c.name || "", { x: doc.x0 + W * 0.45, w: W * 0.55, size: 28, bold: true, align: "right" });
+  const lines = [c.addr, c.tax ? "Adószám: " + c.tax : "", c.phone ? "Tel.: " + c.phone : "", c.email, c.bank ? "Bankszámla: " + c.bank : "", c.web].filter(Boolean);
+  for (const l of lines) doc.text(l, { x: doc.x0 + W * 0.45, w: W * 0.55, size: 20, color: "#5f6368", align: "right" });
+  doc.y = Math.max(doc.y, top + 140) + 20;
+  doc.line("#1f3a5f", 4);
+  doc.gap(26);
+  doc.text(title, { size: 46, bold: true, color: "#1f3a5f" });
+  if (sub) doc.text(sub, { size: 22, color: "#5f6368" });
+  doc.gap(14);
+  return lx;
+}
+async function quotePdf(d, fromDraft) {
+  toast("PDF készül…", 8000);
+  if (!d.header.no) d.header.no = offerNo();
+  d.header.date = d.header.date || Q.today();
+  const sm = Q.summary(d);
+  const c = S.snap.company || {};
+  const doc = new PDF.Doc({ footer: c.name || "Árajánlat" });
+  await companyHeader(doc, "ÁRAJÁNLAT", `Szám: ${d.header.no}   ·   Kelt: ${d.header.date}   ·   Érvényes: ${d.header.valid || 30} napig`);
+  const W = doc.W, y0 = doc.y;
+  doc.text("Megrendelő", { size: 20, bold: true, color: "#5f6368", w: W / 2 - 20 });
+  for (const l of [d.header.customer, d.header.cust_addr, d.header.cust_contact].filter(Boolean)) doc.text(l, { size: 24, w: W / 2 - 20 });
+  const y1 = doc.y;
+  doc.y = y0;
+  doc.text("A munkavégzés helye", { x: doc.x0 + W / 2, w: W / 2, size: 20, bold: true, color: "#5f6368" });
+  doc.text(d.header.site || d.title || S.snap.name || "", { x: doc.x0 + W / 2, w: W / 2, size: 24 });
+  doc.y = Math.max(y1, doc.y) + 24;
+  const cols = (a) => [{ t: a[0], w: 0.6, align: "right" }, { t: a[1], w: 4.6 }, { t: a[2], w: 1.5, align: "right" }, { t: a[3], w: 1.6, align: "right" }, { t: a[4], w: 1.8, align: "right" }];
+  const head = () => doc.row(cols(["#", "Megnevezés", "Mennyiség", "Egységár", "Összesen"]).map((x) => Object.assign(x, { color: "#fff" })), { fill: "#1f3a5f", bold: true, size: 20 });
+  head();
+  for (const g of sm.groups) {
+    doc.row([{ t: g.name, w: 8.3, bold: true }, { t: Q.fmtFt(g.total), w: 1.8, align: "right", bold: true }], { fill: "#eef2f7", size: 21, onBreak: head });
+    for (const r of sm.rows.filter((x) => x.group === g.name))
+      doc.row(cols([String(r.n), r.name, `${Q.fmtNum(r.qty)} ${r.unit}`, Q.fmtFt(r.unit_price), Q.fmtFt(r.total)]), { size: 20, onBreak: head });
+  }
+  doc.gap(20);
+  const tot = (a, b, o = {}) => doc.row([{ t: a, w: 6, align: "right", bold: o.bold }, { t: b, w: 2.4, align: "right", bold: o.bold }], { size: o.size || 22, rule: false, pad: 5 });
+  tot("Anyagköltség", Q.fmtFt(sm.mat)); tot("Munkadíj", Q.fmtFt(sm.lab));
+  if (sm.discount) tot(`Kedvezmény (${Q.fmtNum(d.discount)}%)`, "−" + Q.fmtFt(sm.discount));
+  tot("Nettó összesen", Q.fmtFt(sm.net), { bold: true }); tot(`ÁFA (${Q.fmtNum(d.vat)}%)`, Q.fmtFt(sm.vat));
+  doc.ensure(60); doc.line("#1f3a5f", 3); doc.gap(6);
+  tot("Bruttó végösszeg", Q.fmtFt(sm.gross), { bold: true, size: 30 });
+  doc.gap(26);
+  for (const [t, v] of [["Fizetési feltételek", d.header.pay], ["Teljesítési határidő", d.header.deadline], ["Jótállás", d.header.warranty], ["Megjegyzés", d.header.note]]) {
+    if (!v) continue;
+    doc.ensure(70);
+    doc.text(t, { size: 20, bold: true, color: "#5f6368" });
+    doc.text(v, { size: 21 });
+    doc.gap(10);
+  }
+  doc.gap(50); doc.ensure(120);
+  doc.text("…………………………………………", { x: doc.x0 + W * 0.55, w: W * 0.45, size: 22, align: "center" });
+  doc.text(c.name || "Ajánlattevő", { x: doc.x0 + W * 0.55, w: W * 0.45, size: 20, align: "center", color: "#5f6368" });
+  const pdf = await doc.toPdf(`Arajanlat ${d.header.no}`);
+  const name = `Árajánlat ${d.header.no}${d.header.customer ? " - " + d.header.customer : ""}.pdf`.replace(/[\\/:*?"<>|]/g, "-");
+  if (fromDraft) { S.quote.header.no = d.header.no; await saveQuoteItem(d); }
+  await shareFile(pdf, name, `Árajánlat – ${S.snap.name}`);
+}
+
+// ------------------------------------------------------------------ hibalista PDF (fotókkal és alaprajz-részlettel)
+async function defectPdf() {
+  const its = Object.values(S.items).filter((it) => !it.deleted && ["hiba", "feladat", "jegyzet", "foto", "meres"].includes(it.kind));
+  if (!its.length) return toast("Nincs bejegyzés.");
+  const onlyOpen = confirm("Csak a nyitott hibák és feladatok kerüljenek bele?\n(Mégse: minden bejegyzés.)");
+  let list = onlyOpen ? its.filter((it) => (it.kind === "hiba" || it.kind === "feladat") && it.status !== "kesz") : its;
+  if (!list.length) return toast("Nincs nyitott hiba vagy feladat.");
+  list.sort((a, b) => (a.status === "kesz") - (b.status === "kesz") || (a.room || "").localeCompare(b.room || "", "hu") || a.created - b.created);
+  toast("PDF készül…", 15000);
+  const c = S.snap.company || {};
+  const doc = new PDF.Doc({ footer: `${S.snap.name} – hibalista` });
+  await companyHeader(doc, onlyOpen ? "HIBALISTA" : "HELYSZÍNI BEJEGYZÉSEK", `${S.snap.name}   ·   ${fmtDate(Date.now())}   ·   ${list.length} tétel`);
+  const pageImgs = {};
+  const W = doc.W;
+  let n = 0;
+  for (const it of list) {
+    n++;
+    const hasPlan = it.x !== null && it.x !== undefined && S.snap.pages.find((p) => p.pid === it.pid);
+    const need = 90 + (it.photos.length || hasPlan ? 330 : 0);
+    doc.ensure(need);
+    const y0 = doc.y;
+    const done = it.status === "kesz";
+    doc.text(`${n}. ${KIND[it.kind].t}${it.room ? " – " + it.room : ""}${done ? "   ✓ KÉSZ" : ""}`, { size: 26, bold: true, color: done ? "#188038" : it.kind === "hiba" ? "#c5221f" : "#202124" });
+    doc.text(itemDesc(it) || "(nincs leírás)", { size: 22 });
+    doc.text(`Felvéve: ${fmtDate(it.created)}`, { size: 18, color: "#80868b" });
+    doc.gap(8);
+    let x = doc.x0;
+    const ph = 300, yImg = doc.y;
+    if (hasPlan) {
+      const pg = S.snap.pages.find((p) => p.pid === it.pid);
+      try {
+        if (!pageImgs[pg.pid]) pageImgs[pg.pid] = await loadImg(await blobUrl(pg.img));
+        const im = pageImgs[pg.pid];
+        const cw = Math.min(im.width, 520), chh = Math.min(im.height, 390);
+        const sx = Math.max(0, Math.min(im.width - cw, it.x * im.width - cw / 2)), sy = Math.max(0, Math.min(im.height - chh, it.y * im.height - chh / 2));
+        const dw = ph * cw / chh;
+        doc.g.drawImage(im, sx, sy, cw, chh, x, yImg, dw, ph);
+        const px = x + (it.x * im.width - sx) * dw / cw, py = yImg + (it.y * im.height - sy) * ph / chh;
+        doc.g.strokeStyle = "#d93025"; doc.g.lineWidth = 6; doc.g.beginPath(); doc.g.arc(px, py, 22, 0, 7); doc.g.stroke();
+        doc.g.strokeStyle = "#bdc1c6"; doc.g.lineWidth = 2; doc.g.strokeRect(x, yImg, dw, ph);
+        x += dw + 16;
+      } catch (e) { /* kép nélkül */ }
+    }
+    for (const p of it.photos) {
+      if (x > doc.x0 + W - 150) break;
+      try {
+        const im = await loadImg(await blobUrl(p));
+        let dw = ph * im.width / im.height;
+        if (x + dw > doc.x0 + W) dw = doc.x0 + W - x;
+        const dh = Math.min(ph, dw * im.height / im.width);
+        doc.image(im, x, yImg, dw, dh);
+        x += dw + 16;
+      } catch (e) { /* hiányzó fotó */ }
+    }
+    if (x > doc.x0) doc.y = yImg + ph;
+    doc.gap(18); doc.line(); doc.gap(18);
+    if (doc.y < y0) doc.y = doc.y;   // új lapra került
+  }
+  const pdf = await doc.toPdf("Hibalista");
+  await shareFile(pdf, `Hibalista - ${S.snap.name}.pdf`.replace(/[\\/:*?"<>|]/g, "-"), `Hibalista – ${S.snap.name}`);
+}
+
+// ------------------------------------------------------------------ anyaglista
+function renderMats() {
+  const has = S.quote && Object.keys(S.quote).length;
+  const doc = buildDoc.call(null, S.quote || (S.quote = { sel: {}, header: {}, discount: 0, qty: {}, off: [], extra: [] }));
+  const mats = Q.materials(doc);
+  const got = LS.get("got:" + S.proj.id, {});
+  const done = mats.filter((m) => got[m.key + "|" + m.unit]).length;
+  $("#main").innerHTML = `<div class="pad">
+    <h2>Anyaglista vásárláshoz</h2>
+    <p class="mute">${has ? "Az Ajánlat fülön választott helyiségekből és sablonokból" : "Minden helyiség a javasolt sablonnal (az Ajánlat fülön módosítható)"}, a helyszíni mérésekkel. Egész kiszerelésre kerekítve, veszteséggel.</p>
+    <p><b>${done} / ${mats.length}</b> megvéve</p>
+    <div class="list">${mats.map((m) => {
+      const k = m.key + "|" + m.unit, on = !!got[k];
+      return `<div class="it ${on ? "done" : ""}" data-k="${esc(k)}"><span class="check ${on ? "on" : ""}">✓</span><div class="main">
+        <div class="t1">${esc(m.name)}</div>
+        <div class="t2"><b>${m.packs !== null ? `${m.packs} ${esc(m.pack_name || "kiszerelés")}` : `${Q.fmtNum(m.buy)} ${esc(m.unit)}`}</b>
+        ${m.packs !== null ? ` (${Q.fmtNum(m.buy)} ${esc(m.unit)}; kell ${Q.fmtNum(m.qty)})` : ""}${m.price ? ` · kb. ${Q.fmtFt(m.cost)}` : ""}</div>
+        <div class="t2">${esc(m.rooms.join(", "))}</div></div></div>`;
+    }).join("") || `<div class="empty">Nincs anyag – válassz sablont az Ajánlat fülön.</div>`}</div>
+    ${mats.length ? `<div class="card"><div class="tot big"><span>Becsült anyagköltség</span><span>${Q.fmtFt(mats.reduce((s, m) => s + m.cost, 0))}</span></div></div>
+    <button class="btn acc wide" id="sh">Lista megosztása (üzenet, e-mail)</button>
+    <button class="btn wide" id="clr" style="margin-top:8px">Pipák törlése</button>` : ""}</div>`;
+  $$(".it[data-k]").forEach((el) => (el.onclick = () => { got[el.dataset.k] = !got[el.dataset.k]; LS.set("got:" + S.proj.id, got); renderMats(); }));
+  if ($("#sh")) $("#sh").onclick = () => {
+    const t = `Anyaglista – ${S.snap.name}\n\n` + mats.map((m) => `${got[m.key + "|" + m.unit] ? "✓" : "☐"} ${m.name}: ${m.packs !== null ? `${m.packs} ${m.pack_name || "kiszerelés"} (${Q.fmtNum(m.buy)} ${m.unit})` : `${Q.fmtNum(m.buy)} ${m.unit}`}`).join("\n");
+    shareText(t, "Anyaglista");
+  };
+  if ($("#clr")) $("#clr").onclick = () => { LS.set("got:" + S.proj.id, {}); renderMats(); };
+}
+
+// ------------------------------------------------------------------ indulás
+if (!NATIVE && "serviceWorker" in navigator) navigator.serviceWorker.register("sw.js", { scope: "./" }).catch(() => {});
+if (NATIVE) {
+  // a telefon „vissza” gombja: előbb a felugró lap / fotó záródik, majd a projektlista, végül kilép
+  NP.App.addListener("backButton", () => {
+    if ($(".viewer")) return $(".viewer").remove();
+    if (!$("#sheet").hidden) return closeSheet();
+    if (S.proj) return renderProjects();
+    NP.App.exitApp();
+  });
+}
+function verNewer(a, b) {
+  const pa = String(a).split(".").map(Number), pb = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0); }
+  return false;
+}
+async function checkUpdate() {
+  // az Android-alkalmazás magától nem frissül: ha a szerver újabbat jelez, felajánljuk a letöltést
+  if (!NATIVE || !navigator.onLine) return;
+  try {
+    const j = await (await fetch(BASE + "/api/ping")).json();
+    const a = j.app || {};
+    if (a.version && a.apk && verNewer(a.version, VERSION) && LS.get("skipVer", "") !== a.version) {
+      sheet(`<h3>Új változat: ${esc(a.version)}</h3><p>Elérhető a telefonos alkalmazás újabb változata. A letöltés után nyisd meg a fájlt, és telepítsd (a régi adatok megmaradnak).</p>
+        <div class="row"><button class="btn" id="later">Később</button><button class="btn pri" id="dl">Letöltés</button></div>`, (box) => {
+        $("#later", box).onclick = () => { LS.set("skipVer", a.version); closeSheet(); };
+        $("#dl", box).onclick = () => { closeSheet(); window.location.href = a.apk; };
+      });
+    }
+  } catch (e) { /* nincs net */ }
+}
+setTimeout(checkUpdate, 3000);
+syncBadge();
+if (S.cred) renderProjects(); else renderLogin();

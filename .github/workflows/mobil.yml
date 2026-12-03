@@ -1,0 +1,82 @@
+# Irodai Segédmunkás – a telefonos alkalmazás (Android) fordítása.
+# A mobil/ mappa változásakor (vagy kézzel indítva) elkészül az APK, és letölthető „artifact”-ként kerül a futás mellé.
+# Aláírás: a tároló titkaiból (ANDROID_KEYSTORE_B64, ANDROID_KEY_PASS). Aláírt APK esetén a „mobil-app” kiadásba is
+# feltölti Segedmunkas.apk néven (előzetes kiadásként, így a gépi program frissítője továbbra is a vNN kiadást látja).
+name: Mobil app (Android)
+
+on:
+  push:
+    paths: ["mobil/**", ".github/workflows/mobil.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Csomagok és webes fájlok
+        working-directory: mobil
+        run: |
+          npm ci --no-audit --no-fund
+          npx cap sync android
+
+      - name: APK fordítása (és aláírása, ha megvan a kulcs)
+        working-directory: mobil/android
+        env:
+          APP_VERSION_CODE: ${{ github.run_number }}
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          chmod +x gradlew
+          export APP_VERSION_NAME=$(node -p "require('../package.json').version")
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/seged.jks"
+            export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/seged.jks"
+          fi
+          ./gradlew --no-daemon assembleRelease
+          rm -f "$RUNNER_TEMP/seged.jks"
+          mkdir -p ../kimenet
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk ../kimenet/Segedmunkas.apk
+            echo "SIGNED=1" >> "$GITHUB_ENV"
+          else
+            cp app/build/outputs/apk/release/app-release-unsigned.apk ../kimenet/Segedmunkas-alairatlan.apk
+          fi
+          ls -la ../kimenet
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segedmunkas-apk
+          path: mobil/kimenet/*.apk
+          retention-days: 30
+
+      - name: "Kiadás – mobil-app (előzetes, nem latest)"
+        if: env.SIGNED == '1' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          V=$(node -p "require('./mobil/package.json').version")
+          NOTES="Irodai Segédmunkás – telefonos alkalmazás (Android) ${V}. Telepítés: töltsd le a Segedmunkas.apk fájlt a telefonon, és nyisd meg."
+          if gh release view mobil-app >/dev/null 2>&1; then
+            gh release upload mobil-app mobil/kimenet/Segedmunkas.apk --clobber
+            gh release edit mobil-app --notes "$NOTES" --prerelease --latest=false
+          else
+            gh release create mobil-app mobil/kimenet/Segedmunkas.apk --title "Telefonos alkalmazás (Android)" --notes "$NOTES" --prerelease --latest=false --target "$GITHUB_SHA"
+          fi
+          LATEST=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          echo "A gépi program legutóbbi kiadása továbbra is: $LATEST"
+          case "$LATEST" in v*) ;; *) echo "HIBA: a latest nem vNN"; exit 1;; esac
